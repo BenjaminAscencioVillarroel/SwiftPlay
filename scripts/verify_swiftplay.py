@@ -656,7 +656,48 @@ def test_live_extraction() -> tuple[ResolvedStream, ResolvedStream]:
         if ("m3u8" in video_stream.primary_url.lower() or "hls" in video_stream.primary_url.lower())
         else "HTTPS"
     )
-    print(f"   Stream video 720p resuelto OK ({vid_proto}).")
+    video_360 = yt.resolve_stream(videos[0].video_id, audio_only=False, quality="360p", use_cache=False)
+    video_1080 = yt.resolve_stream(videos[0].video_id, audio_only=False, quality="1080p", use_cache=False)
+    assert video_360.primary_url.startswith("http") and video_1080.primary_url.startswith("http")
+    if video_360.resolved_height > 0:
+        assert video_360.resolved_height <= 360, f"360p devolvió altura inesperada: {video_360.resolved_height}"
+    if video_1080.resolved_height > 0 and video_360.resolved_height > 0:
+        assert video_1080.resolved_height >= video_360.resolved_height, (
+            f"1080p ({video_1080.resolved_height}) no debería ser menor que 360p ({video_360.resolved_height})"
+        )
+
+    # No cachear resultados degradados (<=360p) bajo calidades HD (720p/1080p)
+    orig_req = yt._worker.request
+    try:
+        yt._worker.request = lambda payload, timeout=40.0: {
+            "video_id": payload["video_id"],
+            "primary_url": "https://example.com/degraded_360.mp4",
+            "resolved_width": 640,
+            "resolved_height": 360,
+        }
+        deg_st = yt.resolve_stream("mock_deg_vid", audio_only=False, quality="1080p", use_cache=False)
+        assert deg_st.resolved_height == 360
+        assert not yt.has_cached_stream("mock_deg_vid", audio_only=False, quality="1080p"), (
+            "Un stream degradado a 360p no debe quedar cacheado como 1080p"
+        )
+        yt._worker.request = lambda payload, timeout=40.0: {
+            "video_id": payload["video_id"],
+            "primary_url": "https://example.com/hd_1080.m3u8",
+            "resolved_width": 1920,
+            "resolved_height": 1080,
+        }
+        hd_st = yt.resolve_stream("mock_hd_vid", audio_only=False, quality="1080p", use_cache=False)
+        assert hd_st.resolved_height == 1080
+        assert yt.has_cached_stream("mock_hd_vid", audio_only=False, quality="1080p")
+    finally:
+        yt._worker.request = orig_req
+        yt.invalidate_stream_cache("mock_deg_vid")
+        yt.invalidate_stream_cache("mock_hd_vid")
+
+    print(
+        f"   Stream video OK ({vid_proto}, 360p={video_360.resolved_height}p, "
+        f"1080p={video_1080.resolved_height}p, sin caché degradada)."
+    )
 
     radio = yt.get_music_radio_queue(songs[0].video_id, limit=10)
     assert len(radio) >= 1, "La cola/radio de YT Music no devolvió pistas"
@@ -835,6 +876,75 @@ def test_gui_and_libmpv_smoke(
         win.video_panel.wheel_scrolled.emit(-1)
         assert win.cfg.video_volume == 54, f"Esperado 54% (Shift -1), obtenido {win.cfg.video_volume}"
         win._on_video_volume_changed(orig_v_vol)
+
+        # Probar selector de calidad (sin duplicados, re-selección de la misma calidad y force_fresh)
+        vp_q_events: list[str] = []
+        ov_q_events: list[str] = []
+        win.video_panel.quality_changed.connect(vp_q_events.append)
+        win.fs_overlay.quality_changed.connect(ov_q_events.append)
+        try:
+            win.video_panel.set_quality_silent("720p")
+            idx_1080 = win.video_panel.quality_combo.findData("1080p")
+            win.video_panel.quality_combo.setCurrentIndex(idx_1080)
+            win.video_panel.quality_combo.activated.emit(idx_1080)
+            assert vp_q_events == ["1080p"], f"Eventos inesperados al cambiar calidad: {vp_q_events}"
+            win.video_panel.quality_combo.activated.emit(idx_1080)
+            assert vp_q_events == ["1080p", "1080p"], (
+                f"Re-seleccionar la misma calidad debe emitir recarga forzada: {vp_q_events}"
+            )
+            win.fs_overlay.set_quality_silent("720p")
+            ov_idx_1080 = win.fs_overlay.quality_combo.findData("1080p")
+            win.fs_overlay.quality_combo.setCurrentIndex(ov_idx_1080)
+            win.fs_overlay.quality_combo.activated.emit(ov_idx_1080)
+            assert ov_q_events == ["1080p"], f"Eventos inesperados en fs_overlay: {ov_q_events}"
+            win.fs_overlay.quality_combo.activated.emit(ov_idx_1080)
+            assert ov_q_events == ["1080p", "1080p"]
+        finally:
+            try:
+                win.video_panel.quality_changed.disconnect(vp_q_events.append)
+            except Exception:
+                pass
+            try:
+                win.fs_overlay.quality_changed.disconnect(ov_q_events.append)
+            except Exception:
+                pass
+
+        orig_q_cfg = win.cfg.video_quality
+        orig_v_item = win._video_item
+        orig_v_pos = win._video_pos
+        orig_audio_only = win.cfg.video_audio_only
+        orig_play_video = win.play_video
+        orig_invalidate = win.yt.invalidate_stream_cache
+        inv_calls: list[str] = []
+        pv_calls: list[tuple[str, float | None, bool]] = []
+        try:
+            win.cfg.video_audio_only = False
+            win._video_item = MediaItem("q_vid_1", "Test Quality", "Autor", "1:00", 60, "", "video")
+            win._video_pos = 42.5
+            win.yt.invalidate_stream_cache = lambda vid: inv_calls.append(vid)
+            win.play_video = lambda it, start_pos=None, *, force_fresh=False: pv_calls.append(
+                (it.video_id, start_pos, force_fresh)
+            )
+            win._on_video_quality_changed("1080p")
+            assert inv_calls == ["q_vid_1"], f"Debe invalidar caché de stream al cambiar calidad: {inv_calls}"
+            assert pv_calls == [("q_vid_1", 42.5, True)], (
+                f"Debe relanzar play_video con force_fresh=True: {pv_calls}"
+            )
+            win.video_panel.set_resolved_quality_info("1080p", 1920, 1080)
+            assert "1920×1080" in win.video_panel.quality_combo.toolTip()
+        finally:
+            win.play_video = orig_play_video
+            win.yt.invalidate_stream_cache = orig_invalidate
+            win._video_item = orig_v_item
+            win._video_pos = orig_v_pos
+            win._video_quality_switch_pending = None
+            win.cfg.video_audio_only = orig_audio_only
+            win.cfg.video_quality = orig_q_cfg
+            win.video_panel.set_quality_silent(orig_q_cfg)
+            win.fs_overlay.set_quality_silent(orig_q_cfg)
+            win.video_panel.set_resolved_quality_info(orig_q_cfg, 0, 0)
+            win.fs_overlay.set_resolved_quality_info(orig_q_cfg, 0, 0)
+            save_config(win.cfg)
 
         win._on_music_volume_changed(50)
         win.music_panel.wheel_scrolled.emit(5)
@@ -4413,6 +4523,9 @@ def test_discord_voice_bridge() -> None:
     from swiftplay.ytdlp_worker import (
         _handle_download_media,
         _handle_resolve_youtube,
+        _is_degraded_video_result,
+        _min_hd_height_for_target,
+        _run_youtube_extraction_chain,
         _should_retry_with_cookies,
         _should_retry_without_cookies,
     )
@@ -4430,6 +4543,58 @@ def test_discord_voice_bridge() -> None:
         "_handle_resolve_youtube debe priorizar HLS m3u8 sin throttling"
     )
     assert "http_chunk_size" in _insp.getsource(_handle_download_media)
+    assert _min_hd_height_for_target(1080) == 720 and _min_hd_height_for_target(720) == 540
+    assert _min_hd_height_for_target(480) == 380 and _min_hd_height_for_target(360) == 0
+    assert _is_degraded_video_result({"resolved_height": 360}, 1080) is True
+    assert _is_degraded_video_result({"resolved_height": 814}, 1080) is False
+
+    # Cadena de extracción video: android (360p) NO debe adelantarse a skip_js=False (1080p)
+    _chain_calls: list[tuple[bool, bool, list[str] | None]] = []
+
+    def _mock_video_extract(cookiefile, *, skip_js=False, player_client=None):
+        _chain_calls.append((cookiefile is not None, skip_js, player_client))
+        if skip_js and not player_client:
+            raise RuntimeError("fast skip_js failed")
+        if player_client == ["android"]:
+            return {"primary_url": "https://ex/360.mp4", "resolved_height": 360}
+        return {"primary_url": "https://ex/1080.m3u8", "resolved_height": 1080}
+
+    _res_hd = _run_youtube_extraction_chain(
+        _mock_video_extract, audio_only=False, max_h=1080
+    )
+    assert _res_hd["resolved_height"] == 1080
+    assert _chain_calls == [(False, True, None), (False, False, None)], (
+        f"Orden inesperado para video HD: {_chain_calls}"
+    )
+
+    # Si skip_js=True devolvió degradado 360p, debe intentar skip_js=False y preferir 1080p
+    _deg_calls: list[tuple[bool, list[str] | None]] = []
+
+    def _mock_degraded_then_hd(cookiefile, *, skip_js=False, player_client=None):
+        _deg_calls.append((skip_js, player_client))
+        if skip_js:
+            return {"primary_url": "https://ex/360.mp4", "resolved_height": 360}
+        return {"primary_url": "https://ex/1080.mp4", "resolved_height": 1080}
+
+    _res_deg = _run_youtube_extraction_chain(
+        _mock_degraded_then_hd, audio_only=False, max_h=1080
+    )
+    assert _res_deg["resolved_height"] == 1080 and _deg_calls == [(True, None), (False, None)]
+
+    # Para audio_only=True se mantiene android rápido tras fallo de skip_js=True
+    _aud_calls: list[tuple[bool, list[str] | None]] = []
+
+    def _mock_audio_extract(cookiefile, *, skip_js=False, player_client=None):
+        _aud_calls.append((skip_js, player_client))
+        if skip_js and not player_client:
+            raise RuntimeError("bot check")
+        return {"primary_url": "https://ex/audio.m4a", "resolved_height": 0}
+
+    _res_aud = _run_youtube_extraction_chain(
+        _mock_audio_extract, audio_only=True, max_h=720
+    )
+    assert _res_aud["primary_url"] == "https://ex/audio.m4a"
+    assert _aud_calls == [(True, None), (True, ["android"])]
 
     mixer.clear()
 
@@ -5308,15 +5473,34 @@ print("RTP_DAVE_OK")
 import ctypes, json, subprocess, urllib.request, urllib.error, asyncio, websockets
 from pathlib import Path
 from swiftplay.screen_share_worker import (
+    Mp4FragmentSplitter,
     WasapiLoopbackCapture,
     _WAVEFORMATEX,
     _WAVEFORMATEXTENSIBLE,
+    _compute_idle_silence_frames,
     build_ffmpeg_command,
     probe_best_encoder,
 )
 import os as _os
 
 assert ctypes.sizeof(_WAVEFORMATEX) == 18 and ctypes.sizeof(_WAVEFORMATEXTENSIBLE) == 40
+# Verificar que micro-huecos (<120 ms) entre paquetes WASAPI no inyectan ceros, y silencio sostenido sí rellena
+assert _compute_idle_silence_frames(10.05, 10.00, 0.0, 0, 48000) == (0, 0.0, 0)
+_pad0, _s_ts, _s_sent = _compute_idle_silence_frames(10.12, 10.00, 0.0, 0, 48000)
+assert _pad0 == 0 and _s_ts == 10.12 and _s_sent == 0
+_pad1, _s_ts, _s_sent = _compute_idle_silence_frames(10.14, 10.00, _s_ts, _s_sent, 48000)
+assert _pad1 == 960 and _s_sent == 960
+_pad2, _s_ts, _s_sent = _compute_idle_silence_frames(10.30, 10.00, _s_ts, _s_sent, 48000)
+assert _pad2 == 2400
+
+# Verificar que Mp4FragmentSplitter conserva hasta 2 fragmentos recientes
+def _box(t, p=b""):
+    return (8 + len(p)).to_bytes(4, "big") + t + p
+_spl = Mp4FragmentSplitter()
+_spl.feed(_box(b"ftyp", b"isom") + _box(b"moov", b"mp4a"))
+for _i in range(3):
+    _spl.feed(_box(b"moof", bytes([_i])) + _box(b"mdat", bytes([_i])))
+assert len(_spl.recent_fragments) == 2 and _spl.latest_fragment == _spl.recent_fragments[-1]
 cap_excl = WasapiLoopbackCapture(exclude_pid=_os.getpid())
 cap_excl.open()
 assert cap_excl.process_excluded is True and cap_excl.ffmpeg_fmt == "f32le", (
@@ -5397,6 +5581,7 @@ with urllib.request.urlopen(info["local_watch_url"], timeout=5) as r:
     assert r.status == 200
     body = r.read().decode("utf-8")
     assert "MediaSource" in body and "WebSocket" in body
+    assert "maintainPlayback" in body and "playbackRate" in body and "end - 0.15" not in body
 
 with urllib.request.urlopen(info["local_stream_url"], timeout=6) as r:
     assert r.status == 200

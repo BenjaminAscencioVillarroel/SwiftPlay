@@ -14,6 +14,26 @@ Chronological log of major milestones and design changes for AI context continui
 
 ---
 
+## 2026-11-29 — Fix Audio Cortado en Link Web de Pantalla Compartida (`screen_share_worker.py`)
+- **Files:** `src/swiftplay/screen_share_worker.py`, `scripts/verify_swiftplay.py`
+- **Changes / Decisions:**
+  - **Eliminación de huecos de silencio en `WasapiLoopbackCapture`:** `_worker()` ahora usa resolución de timer `timeBeginPeriod(1)`, prioridad `THREAD_PRIORITY_ABOVE_NORMAL`, sondeo cada `8 ms`, buffer WASAPI de `400 ms` (con respaldo `200 ms`) y `_compute_idle_silence_frames(..., idle_grace_s=0.12)` para inyectar relleno de ceros únicamente tras silencio sostenido (`>= 120 ms`), eliminando los micro-cortes de audio cuando el host habla en Discord con supresión IA activa.
+  - **Buffering del relay y reproductor MSE web (`ScreenShareRelay`, `Mp4FragmentSplitter`, `_WATCH_HTML_TEMPLATE`):** Colas WS/HTTP ampliadas a `16` fragmentos (`~8 s`), `heartbeat=20.0`, envío de los últimos `2` fragmentos (`~1.0 s`) al unirse, protección del segmento `initChunk` ante recortes, recuperación de `QuotaExceededError`, salto automático de huecos en `vid.buffered`, arranque con `TARGET_LATENCY = 0.85 s` y ajuste suave por `playbackRate` (`1.04x`/`1.08x`) en lugar de saltos constantes a `end - 0.15` que vaciaban el decodificador AAC.
+- **Verified:** `py_compile`, `scripts/verify_swiftplay.py` `[1/6]`–`[6/6]` y diagnóstico en vivo de `WasapiLoopbackCapture` + FFmpeg fMP4 (`0` cortes falsos y PTS continuos).
+
+---
+
+## 2026-11-28 — Fix Calidad de Video YouTube (1080p/720p atrapado en 360p, caché y recarga UI)
+- **Files:** `pyproject.toml`/`uv.lock` (`yt-dlp 2026.11.23`), `src/swiftplay/models.py`, `src/swiftplay/ytdlp_worker.py`, `src/swiftplay/youtube_service.py`, `src/swiftplay/ui/video_surface.py`, `src/swiftplay/ui/video_overlays.py`, `src/swiftplay/ui/main_window.py`, `scripts/verify_swiftplay.py`
+- **Changes / Decisions:**
+  - **Actualización `yt-dlp` (`2026.10.26` -> `2026.11.23`):** Corrige el fallo `TypeError: a.addOnDisposeCallback is not a function` del solver Node EJS cuando se usa `skip_js=False`.
+  - **Cadena de extracción HD-first (`ytdlp_worker.py`):** `_run_youtube_extraction_chain` evita que `player_client=["android"]` (limitado a formato `18` `360p`) capture peticiones de video HD (`720p`/`1080p`) antes de intentar `skip_js=False` y cookies; además, la selección `fmt` exige altura mínima proporcional en HLS (`_min_hd_height_for_target`, aceptando cine `21:9` como `1920×814`) antes de caer a formatos de menor resolución o `android` como último recurso (manteniendo `android` rápido para `audio_only=True`).
+  - **Protección de caché y metadatos de resolución (`models.py`, `youtube_service.py`):** `ResolvedStream` incorpora `resolved_width` y `resolved_height`; `YouTubeService.resolve_stream` no almacena en `_stream_cache` streams degradados a `<= 360p` cuando se solicitó `> 360p`.
+  - **Recarga en caliente y feedback UI (`video_surface.py`, `video_overlays.py`, `main_window.py`):** `_on_video_quality_changed` lee el segundo actual en vivo, invalida la caché del video y relanza `play_video(..., force_fresh=True)`; `quality_combo` escucha `activated` además de `currentIndexChanged` (sin duplicados) para permitir re-aplicar la calidad activa y actualiza el tooltip + toast con la resolución real aplicada (`1920×1080`, etc.).
+- **Verified:** `py_compile`, `scripts/verify_swiftplay.py` `[1/6]`–`[6/6]` y prueba real en `MediaPlayer` cambiando `360p` -> `1080p`.
+
+---
+
 ## 2026-11-26 (4) — Integración de Kick en Directos (debajo de Twitch)
 
 - **Servicio y modelos (`src/swiftplay/kick_service.py`, `src/swiftplay/models.py`):** Se añadió `KickService` (solo `requests`, 100% aislado de `yt_dlp` y del reproductor cuando no está en uso) reutilizando los helpers HLS y formato de `twitch_service.py`. Consulta feeds públicos (`web.kick.com/api/v1/livestreams` con respaldo `featured-livestreams`), busca canales (`kick.com/api/search` enriquecido en paralelo), resuelve URLs directas `kick.com/<slug>` y playlists `.m3u8` con selección de calidad (`auto`, `1080p`, `720p`, `480p`, `360p`, `audio_only`). `MediaItem.kind` incorpora `"kick"`.

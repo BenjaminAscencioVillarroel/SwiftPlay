@@ -6,7 +6,7 @@ import ctypes
 import ctypes.wintypes
 import sys
 
-from PySide6.QtCore import QEvent, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QMouseEvent, QPixmap, QWheelEvent
 from PySide6.QtWidgets import (
     QComboBox,
@@ -170,6 +170,7 @@ class VideoPlayerPanel(QWidget):
         self._current_avatar_url = ""
         self._has_avatar_pix = False
         self._is_resume_preview = False
+        self._quality_changed_by_idx = False
         self._prev_volume = max(10, initial_volume)
 
         root = QVBoxLayout(self)
@@ -384,6 +385,7 @@ class VideoPlayerPanel(QWidget):
         qidx = self.quality_combo.findData(initial_quality)
         self.quality_combo.setCurrentIndex(max(0, qidx))
         self.quality_combo.currentIndexChanged.connect(self._on_quality_combo)
+        self.quality_combo.activated.connect(self._on_quality_combo_activated)
         btn_row.addWidget(self.quality_combo)
 
         self.audio_only_btn = QPushButton(" Solo Audio")
@@ -475,7 +477,20 @@ class VideoPlayerPanel(QWidget):
         if val is not None:
             self.speed_changed.emit(float(val))
 
+    def _reset_quality_idx_flag(self) -> None:
+        self._quality_changed_by_idx = False
+
     def _on_quality_combo(self) -> None:
+        val = self.quality_combo.currentData()
+        if val is not None:
+            self._quality_changed_by_idx = True
+            QTimer.singleShot(0, self._reset_quality_idx_flag)
+            self.quality_changed.emit(str(val))
+
+    def _on_quality_combo_activated(self, _idx: int = -1) -> None:
+        if self._quality_changed_by_idx:
+            self._quality_changed_by_idx = False
+            return
         val = self.quality_combo.currentData()
         if val is not None:
             self.quality_changed.emit(str(val))
@@ -644,9 +659,23 @@ class VideoPlayerPanel(QWidget):
     def set_quality_silent(self, quality: str) -> None:
         idx = self.quality_combo.findData(quality)
         if idx >= 0:
+            if self.quality_combo.currentIndex() != idx:
+                self._quality_changed_by_idx = False
             self.quality_combo.blockSignals(True)
             self.quality_combo.setCurrentIndex(idx)
             self.quality_combo.blockSignals(False)
+
+    def set_resolved_quality_info(self, requested: str, width: int = 0, height: int = 0) -> None:
+        if height > 0 and width > 0:
+            self.quality_combo.setToolTip(
+                f"Calidad de video ({requested} · reproduciendo {width}×{height})"
+            )
+        elif height > 0:
+            self.quality_combo.setToolTip(
+                f"Calidad de video ({requested} · reproduciendo {height}p)"
+            )
+        else:
+            self.quality_combo.setToolTip("Calidad de video")
 
     def set_volume_silent(self, vol: int) -> None:
         self.vol_slider.blockSignals(True)

@@ -1712,9 +1712,17 @@ class YouTubeService:
                 video_enabled=bool(data.get("video_enabled", not audio_only)),
                 is_live=bool(data.get("is_live", False)),
                 live_start_ts=float(data.get("live_start_ts") or 0.0),
+                resolved_width=int(data.get("resolved_width") or 0),
+                resolved_height=int(data.get("resolved_height") or 0),
             )
             res_box[0] = resolved
-            if not resolved.is_live:
+            req_max_h = QUALITY_HEIGHT_MAP.get(quality, 720)
+            is_degraded = (
+                (not audio_only)
+                and req_max_h > 360
+                and 0 < resolved.resolved_height <= 360
+            )
+            if not resolved.is_live and not is_degraded:
                 now = time.monotonic()
                 with self._stream_lock:
                     self._prune_expired_streams_locked(now)

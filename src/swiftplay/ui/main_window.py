@@ -61,7 +61,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from swiftplay.config import AppConfig, clamp_speed, load_config, save_config, validate_theme
+from swiftplay.config import AppConfig, clamp_speed, load_config, save_config, validate_quality, validate_theme
 from swiftplay.discord_service import DiscordService
 from swiftplay.media_keys import GlobalMediaKeyFilter
 from swiftplay.models import (
@@ -148,7 +148,7 @@ from swiftplay.windows_os import (
     is_win32_disabled_parent_click,
     trim_process_memory,
 )
-from swiftplay.youtube_service import YouTubeService
+from swiftplay.youtube_service import QUALITY_HEIGHT_MAP, YouTubeService
 
 
 class _TaskSignals(QObject):
@@ -453,6 +453,7 @@ class MainWindow(QMainWindow):
         self._last_saved_video_ts: float = 0.0
         self._last_saved_session_ts: float = 0.0
         self._prev_video_vol: int = max(10, self.cfg.video_volume)
+        self._video_quality_switch_pending: str | None = None
 
         self._music_item: MediaItem | None = None
         self._music_pos: float = 0.0
@@ -5798,6 +5799,7 @@ class MainWindow(QMainWindow):
             )
         )
         self.video_panel.set_audio_only_visual(audio_only)
+        self.video_panel.set_resolved_quality_info(quality, 0, 0)
         self.video_panel.set_loading_state(not is_cached)
         self.video_panel.set_status(
             "Conectando al directo..." if is_yt_live else ("" if is_cached else "Cargando video...")
@@ -5805,6 +5807,7 @@ class MainWindow(QMainWindow):
         self.fs_overlay.set_live_mode(is_yt_live, is_twitch=False)
         self.fs_overlay.set_item(item, wl_saved)
         self.fs_overlay.set_audio_only_silent(audio_only)
+        self.fs_overlay.set_resolved_quality_info(quality, 0, 0)
         self._sync_bottom_bar()
         self._update_bottom_bar_visibility()
         self._refresh_close_media_btn()
@@ -5982,6 +5985,24 @@ class MainWindow(QMainWindow):
             allow_seek=is_yt_live,
             start_paused=start_paused,
         )
+        rw = int(getattr(stream, "resolved_width", 0) or 0)
+        rh = int(getattr(stream, "resolved_height", 0) or 0)
+        self.video_panel.set_resolved_quality_info(self.cfg.video_quality, rw, rh)
+        self.fs_overlay.set_resolved_quality_info(self.cfg.video_quality, rw, rh)
+        pending_q = self._video_quality_switch_pending
+        self._video_quality_switch_pending = None
+        if pending_q:
+            if rh > 0:
+                req_h = QUALITY_HEIGHT_MAP.get(pending_q, 720)
+                min_expected = 720 if req_h >= 1080 else (540 if req_h >= 720 else (380 if req_h >= 480 else 0))
+                if min_expected > 0 and rh < min_expected:
+                    self.show_toast(f"Calidad aplicada: {rh}p (máxima disponible)")
+                elif rw > 0:
+                    self.show_toast(f"Calidad actualizada a {pending_q} ({rw}×{rh})")
+                else:
+                    self.show_toast(f"Calidad actualizada a {pending_q}")
+            else:
+                self.show_toast(f"Calidad actualizada a {pending_q}")
         self._video_paused = start_paused
         self.video_panel.set_paused(start_paused)
         self.fs_overlay.set_paused(start_paused)
@@ -5994,6 +6015,7 @@ class MainWindow(QMainWindow):
         if gen != self._video_play_gen:
             return
         self._video_resolving_id = None
+        self._video_quality_switch_pending = None
         self._wp_pending_video_sync = None
         self._wp_pending_video_pause = None
         self._video_buffering = False
@@ -8269,6 +8291,7 @@ class MainWindow(QMainWindow):
         self._notify_wp_local_event("video", "speed")
 
     def _on_video_quality_changed(self, quality: str) -> None:
+        quality = validate_quality(quality)
         self.cfg.video_quality = quality
         save_config(self.cfg)
         self.video_panel.set_quality_silent(quality)
@@ -8279,7 +8302,18 @@ class MainWindow(QMainWindow):
             elif self._video_item.kind == "kick":
                 self.play_kick_stream(self._video_item)
             else:
-                self.play_video(self._video_item, start_pos=self._video_pos)
+                resume_pos = self._video_pos
+                if self.video_player.has_active_stream and not self._video_item.is_live:
+                    try:
+                        live_pos = self.video_player.get_property("time-pos")
+                        if live_pos is not None and float(live_pos) >= 0.0:
+                            resume_pos = float(live_pos)
+                            self._video_pos = resume_pos
+                    except Exception:
+                        pass
+                self.yt.invalidate_stream_cache(self._video_item.video_id)
+                self._video_quality_switch_pending = quality
+                self.play_video(self._video_item, start_pos=resume_pos, force_fresh=True)
 
     def _on_audio_only_toggled(self, audio_only: bool) -> None:
         self.cfg.video_audio_only = audio_only

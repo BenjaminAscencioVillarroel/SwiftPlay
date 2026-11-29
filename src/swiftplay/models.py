@@ -192,3 +192,5 @@ class ResolvedStream:
     video_enabled: bool = True
     is_live: bool = False
     live_start_ts: float = 0.0
+    resolved_width: int = 0
+    resolved_height: int = 0

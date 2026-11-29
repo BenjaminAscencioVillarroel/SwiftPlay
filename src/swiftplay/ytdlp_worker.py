@@ -383,6 +383,100 @@ def _should_retry_with_cookies(err_text: str) -> bool:
     )
 
 
+def _min_hd_height_for_target(max_h: int) -> int:
+    """Altura mínima aceptable para no degradar a 360p cuando se pidió HD/480p (acepta 21:9)."""
+    if max_h >= 1080:
+        return 720
+    if max_h >= 720:
+        return 540
+    if max_h >= 480:
+        return 380
+    return 0
+
+
+def _is_degraded_video_result(data: dict[str, Any], max_h: int) -> bool:
+    """True si se pidió >360p pero la extracción solo devolvió <=360p."""
+    return max_h > 360 and 0 < int(data.get("resolved_height") or 0) <= 360
+
+
+def _run_youtube_extraction_chain(
+    extract_fn: Callable[..., dict[str, Any]],
+    *,
+    audio_only: bool,
+    max_h: int,
+    retry_with_cookies_fn: Callable[[str], bool] = _should_retry_with_cookies,
+    cookiefile_ctx_fn: Callable[[], contextlib.AbstractContextManager[str | None]] = _cookiefile_context,
+) -> dict[str, Any]:
+    """Ejecuta la cadena de extracción YT preservando HD para video y ruta rápida android para audio."""
+    if audio_only:
+        try:
+            return extract_fn(None, skip_js=True)
+        except Exception:
+            try:
+                # Respaldo rápido android sin cookies ni solver JS (evita bot-check en música/audio).
+                return extract_fn(None, skip_js=True, player_client=["android"])
+            except Exception:
+                try:
+                    return extract_fn(None, skip_js=False)
+                except Exception as exc_no_ck:
+                    if retry_with_cookies_fn(str(exc_no_ck)):
+                        with cookiefile_ctx_fn() as ck:
+                            if ck is not None:
+                                try:
+                                    return extract_fn(ck, skip_js=False)
+                                except Exception:
+                                    raise exc_no_ck
+                    raise
+
+    best_fallback: dict[str, Any] | None = None
+    primary_err: Exception | None = None
+
+    def _accept(res: dict[str, Any]) -> bool:
+        nonlocal best_fallback
+        res_h = int(res.get("resolved_height") or 0)
+        if best_fallback is None or res_h > int(best_fallback.get("resolved_height") or 0):
+            best_fallback = res
+        return not _is_degraded_video_result(res, max_h)
+
+    try:
+        res = extract_fn(None, skip_js=True)
+        if _accept(res):
+            return res
+    except Exception as exc:
+        primary_err = exc
+
+    try:
+        res = extract_fn(None, skip_js=False)
+        if _accept(res):
+            return res
+    except Exception as exc:
+        if primary_err is None:
+            primary_err = exc
+
+    if best_fallback is not None or retry_with_cookies_fn(str(primary_err or "")):
+        with cookiefile_ctx_fn() as ck:
+            if ck is not None:
+                try:
+                    res = extract_fn(ck, skip_js=False)
+                    if _accept(res):
+                        return res
+                except Exception:
+                    pass
+
+    if best_fallback is None:
+        try:
+            # Último recurso si todo lo demás falló (puede quedar limitado a 360p).
+            return extract_fn(None, skip_js=True, player_client=["android"])
+        except Exception:
+            pass
+
+    if best_fallback is not None:
+        return best_fallback
+    if primary_err is not None:
+        raise primary_err
+    raise RuntimeError("No se pudo resolver el stream de YouTube.")
+
+
 def _handle_resolve_youtube(req: dict[str, Any]) -> dict[str, Any]:
     from swiftplay.youtube_service import QUALITY_HEIGHT_MAP, _pick_best_thumb
 
@@ -397,14 +491,28 @@ def _handle_resolve_youtube(req: dict[str, Any]) -> dict[str, Any]:
             "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best"
         )
     else:
-        fmt = (
-            f"bestvideo[height<={max_h}][vcodec!*=av01][protocol*=m3u8]+bestaudio[protocol*=m3u8]/"
-            f"bestvideo[height<={max_h}][protocol*=m3u8]+bestaudio[protocol*=m3u8]/"
-            f"best[height<={max_h}][protocol*=m3u8]/"
-            f"bestvideo[height<={max_h}][vcodec!*=av01]+bestaudio/"
-            f"bestvideo[height<={max_h}]+bestaudio/"
-            f"best[height<={max_h}]/best"
-        )
+        min_hls_h = _min_hd_height_for_target(max_h)
+        if min_hls_h > 0:
+            fmt = (
+                f"bestvideo[height<={max_h}][height>={min_hls_h}][vcodec!*=av01][protocol*=m3u8]+bestaudio[protocol*=m3u8]/"
+                f"bestvideo[height<={max_h}][height>={min_hls_h}][protocol*=m3u8]+bestaudio[protocol*=m3u8]/"
+                f"best[height<={max_h}][height>={min_hls_h}][protocol*=m3u8]/"
+                f"bestvideo[height<={max_h}][vcodec!*=av01]+bestaudio/"
+                f"bestvideo[height<={max_h}]+bestaudio/"
+                f"bestvideo[height<={max_h}][vcodec!*=av01][protocol*=m3u8]+bestaudio[protocol*=m3u8]/"
+                f"bestvideo[height<={max_h}][protocol*=m3u8]+bestaudio[protocol*=m3u8]/"
+                f"best[height<={max_h}][protocol*=m3u8]/"
+                f"best[height<={max_h}]/best"
+            )
+        else:
+            fmt = (
+                f"bestvideo[height<={max_h}][vcodec!*=av01][protocol*=m3u8]+bestaudio[protocol*=m3u8]/"
+                f"bestvideo[height<={max_h}][protocol*=m3u8]+bestaudio[protocol*=m3u8]/"
+                f"best[height<={max_h}][protocol*=m3u8]/"
+                f"bestvideo[height<={max_h}][vcodec!*=av01]+bestaudio/"
+                f"bestvideo[height<={max_h}]+bestaudio/"
+                f"best[height<={max_h}]/best"
+            )
 
     def _extract(
         cookiefile: str | None,
@@ -436,6 +544,8 @@ def _handle_resolve_youtube(req: dict[str, Any]) -> dict[str, Any]:
         primary_url = ""
         audio_url: str | None = None
         headers: dict[str, str] = {}
+        resolved_width = 0
+        resolved_height = 0
 
         if requested and len(requested) >= 2:
             v_fmt = requested[0]
@@ -447,9 +557,14 @@ def _handle_resolve_youtube(req: dict[str, Any]) -> dict[str, Any]:
                 primary_url = str(v_fmt.get("url") or "")
                 audio_url = str(a_fmt.get("url") or "") or None
                 headers = dict(v_fmt.get("http_headers") or {})
+                resolved_width = int(v_fmt.get("width") or info.get("width") or 0)
+                resolved_height = int(v_fmt.get("height") or info.get("height") or 0)
         else:
             primary_url = str(info.get("url") or "")
             headers = dict(info.get("http_headers") or {})
+            if not audio_only:
+                resolved_width = int(info.get("width") or 0)
+                resolved_height = int(info.get("height") or 0)
 
         if not primary_url:
             raise RuntimeError("yt-dlp no devolvió una URL reproducible.")
@@ -469,28 +584,16 @@ def _handle_resolve_youtube(req: dict[str, Any]) -> dict[str, Any]:
             "live_start_ts": (
                 float(info.get("release_timestamp") or 0.0) if is_live else 0.0
             ),
+            "resolved_width": resolved_width,
+            "resolved_height": resolved_height,
         }
 
     try:
-        try:
-            # Ruta rápida HLS-first sin cookies ni solver JS (evita throttling 17 KB/s y acelera ~2x).
-            return _extract(None, skip_js=True)
-        except Exception:
-            try:
-                # Respaldo rápido android sin cookies ni solver JS (evita bot-check en música/VOD).
-                return _extract(None, skip_js=True, player_client=["android"])
-            except Exception:
-                try:
-                    return _extract(None, skip_js=False)
-                except Exception as exc_no_ck:
-                    if _should_retry_with_cookies(str(exc_no_ck)):
-                        with _cookiefile_context() as ck:
-                            if ck is not None:
-                                try:
-                                    return _extract(ck, skip_js=False)
-                                except Exception:
-                                    raise exc_no_ck
-                    raise
+        return _run_youtube_extraction_chain(
+            _extract,
+            audio_only=audio_only,
+            max_h=max_h,
+        )
     finally:
         gc.collect()
 
@@ -629,10 +732,24 @@ def _handle_download_media(
         try:
             prepared = _run_dl(None)
         except Exception as exc_no_ck:
-            try:
-                downloaded_file.clear()
-                prepared = _run_dl(None, player_client=["android"])
-            except Exception:
+            if mode == "music" or max_h <= 360:
+                try:
+                    downloaded_file.clear()
+                    prepared = _run_dl(None, player_client=["android"])
+                except Exception:
+                    if _should_retry_with_cookies(str(exc_no_ck)):
+                        with _cookiefile_context() as ck:
+                            if ck is not None:
+                                downloaded_file.clear()
+                                try:
+                                    prepared = _run_dl(ck)
+                                except Exception:
+                                    raise exc_no_ck
+                            else:
+                                raise exc_no_ck
+                    else:
+                        raise exc_no_ck
+            else:
                 if _should_retry_with_cookies(str(exc_no_ck)):
                     with _cookiefile_context() as ck:
                         if ck is not None:
@@ -640,11 +757,23 @@ def _handle_download_media(
                             try:
                                 prepared = _run_dl(ck)
                             except Exception:
-                                raise exc_no_ck
+                                downloaded_file.clear()
+                                try:
+                                    prepared = _run_dl(None, player_client=["android"])
+                                except Exception:
+                                    raise exc_no_ck
                         else:
-                            raise exc_no_ck
+                            downloaded_file.clear()
+                            try:
+                                prepared = _run_dl(None, player_client=["android"])
+                            except Exception:
+                                raise exc_no_ck
                 else:
-                    raise exc_no_ck
+                    try:
+                        downloaded_file.clear()
+                        prepared = _run_dl(None, player_client=["android"])
+                    except Exception:
+                        raise exc_no_ck
 
         if mode == "music":
             final = prepared.with_suffix(".m4a")

@@ -7,6 +7,7 @@ HTTP/WebSocket MSE + túnel rápido cloudflared fuera del proceso GUI (0 MB en r
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import ctypes
 from ctypes import wintypes
 import hmac
@@ -89,7 +90,7 @@ class Mp4FragmentSplitter:
         self._moov_box: bytes | None = None
         self._init_segment: bytes | None = None
         self._pending_moof: bytes | None = None
-        self._latest_fragment: bytes | None = None
+        self._recent_fragments: deque[bytes] = deque(maxlen=2)
         self._codec_mime: str = 'video/mp4; codecs="avc1.4D4028"'
         self._has_audio: bool = False
         self._on_fragment = on_fragment
@@ -100,7 +101,11 @@ class Mp4FragmentSplitter:
 
     @property
     def latest_fragment(self) -> bytes | None:
-        return self._latest_fragment
+        return self._recent_fragments[-1] if self._recent_fragments else None
+
+    @property
+    def recent_fragments(self) -> tuple[bytes, ...]:
+        return tuple(self._recent_fragments)
 
     @property
     def codec_mime(self) -> str:
@@ -161,7 +166,7 @@ class Mp4FragmentSplitter:
                 if self._pending_moof is not None:
                     frag = self._pending_moof + box
                     self._pending_moof = None
-                    self._latest_fragment = frag
+                    self._recent_fragments.append(frag)
                     emitted.append(frag)
                     if self._on_fragment is not None:
                         self._on_fragment(frag)
@@ -359,6 +364,32 @@ class _PROPVARIANT_BLOB(ctypes.Structure):
     ]
 
 
+def _compute_idle_silence_frames(
+    now: float,
+    last_real_ts: float,
+    silence_start_ts: float,
+    silence_sent_frames: int,
+    sample_rate: int,
+    *,
+    idle_grace_s: float = 0.12,
+    min_chunk_s: float = 0.02,
+    max_chunk_s: float = 0.05,
+) -> tuple[int, float, int]:
+    """Calcula relleno de silencio solo tras silencio sostenido (>=120 ms), evitando huecos en audio activo."""
+    if (now - last_real_ts) + 1e-6 < idle_grace_s:
+        return 0, 0.0, 0
+    if silence_start_ts <= 0.0:
+        silence_start_ts = now
+        silence_sent_frames = 0
+    want_frames = int(round((now - silence_start_ts) * sample_rate))
+    missing = want_frames - silence_sent_frames
+    min_frames = max(1, int(sample_rate * min_chunk_s))
+    if missing < min_frames:
+        return 0, silence_start_ts, silence_sent_frames
+    pad_frames = min(missing, max(min_frames, int(sample_rate * max_chunk_s)))
+    return pad_frames, silence_start_ts, silence_sent_frames + pad_frames
+
+
 class WasapiLoopbackCapture:
     """Captura loopback de salida predeterminada Windows por COM/ctypes puros.
 
@@ -554,7 +585,9 @@ class WasapiLoopbackCapture:
             ctypes.c_void_p,
             ctypes.c_void_p,
         )(ac_vt[3])
-        hr = init_fn(self._ac_ptr, 0, 0x00020000, 2000000, 0, ctypes.byref(wf), None)
+        hr = init_fn(self._ac_ptr, 0, 0x00020000, 4000000, 0, ctypes.byref(wf), None)
+        if hr < 0:
+            hr = init_fn(self._ac_ptr, 0, 0x00020000, 2000000, 0, ctypes.byref(wf), None)
         if hr < 0:
             raise RuntimeError(f"Initialize Process_Loopback falló (0x{hr & 0xFFFFFFFF:08X})")
 
@@ -660,7 +693,9 @@ class WasapiLoopbackCapture:
             ctypes.c_void_p,
         )(ac_vt[3])
         # AUDCLNT_SHAREMODE_SHARED=0, AUDCLNT_STREAMFLAGS_LOOPBACK=0x00020000
-        hr = init_fn(self._ac_ptr, 0, 0x00020000, 2000000, 0, self._wf_ptr, None)
+        hr = init_fn(self._ac_ptr, 0, 0x00020000, 4000000, 0, self._wf_ptr, None)
+        if hr < 0:
+            hr = init_fn(self._ac_ptr, 0, 0x00020000, 2000000, 0, self._wf_ptr, None)
         if hr < 0:
             raise RuntimeError(f"Initialize WASAPI loopback falló (0x{hr & 0xFFFFFFFF:08X})")
 
@@ -719,8 +754,8 @@ class WasapiLoopbackCapture:
 
         bpf = self.bytes_per_frame
         sr = self.sample_rate
-        tick_s = 0.02
-        silence_tick = b"\x00" * max(bpf, int(round(sr * tick_s)) * bpf)
+        tick_s = 0.008
+        silence_tick = b"\x00" * max(bpf, int(round(sr * 0.02)) * bpf)
 
         def _worker() -> None:
             pkt_frames = wintypes.UINT(0)
@@ -730,77 +765,107 @@ class WasapiLoopbackCapture:
             dev_pos = ctypes.c_uint64(0)
             qpc_pos = ctypes.c_uint64(0)
             next_tick = time.monotonic() + tick_s
-            sent_frames = 0
-            start_ts = time.monotonic()
+            last_real_ts = time.monotonic()
+            silence_start_ts = 0.0
+            silence_sent_frames = 0
 
-            while self._running:
-                now = time.monotonic()
-                sleep_s = next_tick - now
-                if sleep_s > 0.001:
-                    time.sleep(sleep_s)
-                next_tick += tick_s
-                if (time.monotonic() - next_tick) > 0.15:
-                    next_tick = time.monotonic() + tick_s
-
-                chunks: list[bytes] = []
-                frames_this_tick = 0
+            winmm = None
+            timer_period_set = False
+            if sys.platform == "win32":
                 try:
-                    for _ in range(64):
-                        if not self._running:
-                            break
-                        hr = get_next(self._cap_ptr, ctypes.byref(pkt_frames))
-                        if hr != 0 or pkt_frames.value == 0:
-                            break
-                        hr = get_buf(
-                            self._cap_ptr,
-                            ctypes.byref(data_ptr),
-                            ctypes.byref(num_frames),
-                            ctypes.byref(flags),
-                            ctypes.byref(dev_pos),
-                            ctypes.byref(qpc_pos),
+                    winmm = ctypes.windll.winmm
+                    if winmm.timeBeginPeriod(1) == 0:
+                        timer_period_set = True
+                except Exception:
+                    winmm = None
+                try:
+                    kernel32 = ctypes.windll.kernel32
+                    # THREAD_PRIORITY_ABOVE_NORMAL = 1 para no perder paquetes WASAPI durante habla/IA en Discord
+                    kernel32.SetThreadPriority(kernel32.GetCurrentThread(), 1)
+                except Exception:
+                    pass
+
+            try:
+                while self._running:
+                    now = time.monotonic()
+                    sleep_s = next_tick - now
+                    if sleep_s > 0.001:
+                        time.sleep(sleep_s)
+                    next_tick += tick_s
+                    if (time.monotonic() - next_tick) > 0.08:
+                        next_tick = time.monotonic() + tick_s
+
+                    chunks: list[bytes] = []
+                    frames_this_tick = 0
+                    try:
+                        for _ in range(64):
+                            if not self._running:
+                                break
+                            hr = get_next(self._cap_ptr, ctypes.byref(pkt_frames))
+                            if hr != 0 or pkt_frames.value == 0:
+                                break
+                            hr = get_buf(
+                                self._cap_ptr,
+                                ctypes.byref(data_ptr),
+                                ctypes.byref(num_frames),
+                                ctypes.byref(flags),
+                                ctypes.byref(dev_pos),
+                                ctypes.byref(qpc_pos),
+                            )
+                            if hr != 0:
+                                break
+                            n_fr = int(num_frames.value)
+                            try:
+                                if n_fr > 0:
+                                    byte_len = n_fr * bpf
+                                    if int(flags.value) & 0x2:  # AUDCLNT_BUFFERFLAGS_SILENT
+                                        chunks.append(b"\x00" * byte_len)
+                                    else:
+                                        chunks.append(ctypes.string_at(data_ptr.value, byte_len))
+                                    frames_this_tick += n_fr
+                            finally:
+                                rel_buf(self._cap_ptr, num_frames.value)
+                            if n_fr <= 0:
+                                break
+                    except Exception:
+                        break
+
+                    if not self._running:
+                        break
+
+                    now_post = time.monotonic()
+                    if frames_this_tick > 0:
+                        payload = b"".join(chunks)
+                        last_real_ts = now_post
+                        silence_start_ts = 0.0
+                        silence_sent_frames = 0
+                    else:
+                        pad_frames, silence_start_ts, silence_sent_frames = _compute_idle_silence_frames(
+                            now_post,
+                            last_real_ts,
+                            silence_start_ts,
+                            silence_sent_frames,
+                            sr,
                         )
-                        if hr != 0:
-                            break
-                        n_fr = int(num_frames.value)
-                        try:
-                            if n_fr > 0:
-                                byte_len = n_fr * bpf
-                                if int(flags.value) & 0x2:  # AUDCLNT_BUFFERFLAGS_SILENT
-                                    chunks.append(b"\x00" * byte_len)
-                                else:
-                                    chunks.append(ctypes.string_at(data_ptr.value, byte_len))
-                                frames_this_tick += n_fr
-                        finally:
-                            rel_buf(self._cap_ptr, num_frames.value)
-                        if n_fr <= 0:
-                            break
-                except Exception:
-                    break
+                        if pad_frames <= 0:
+                            continue
+                        payload = (
+                            silence_tick
+                            if pad_frames * bpf == len(silence_tick)
+                            else (b"\x00" * (pad_frames * bpf))
+                        )
 
-                if not self._running:
-                    break
-
-                if frames_this_tick > 0:
-                    payload = b"".join(chunks)
-                    sent_frames += frames_this_tick
-                else:
-                    expected_frames = int((time.monotonic() - start_ts) * sr)
-                    missing = expected_frames - sent_frames
-                    if missing <= 0:
-                        continue
-                    pad_frames = min(missing, int(sr * 0.05))
-                    payload = (
-                        silence_tick
-                        if pad_frames * bpf == len(silence_tick)
-                        else (b"\x00" * (pad_frames * bpf))
-                    )
-                    sent_frames += pad_frames
-
-                try:
-                    sink.write(payload)
-                    sink.flush()
-                except Exception:
-                    break
+                    try:
+                        sink.write(payload)
+                        sink.flush()
+                    except Exception:
+                        break
+            finally:
+                if timer_period_set and winmm is not None:
+                    try:
+                        winmm.timeEndPeriod(1)
+                    except Exception:
+                        pass
 
         self._thread = threading.Thread(target=_worker, daemon=True, name="wasapi-loopback")
         self._thread.start()
@@ -1260,7 +1325,17 @@ _WATCH_HTML_TEMPLATE = """<!DOCTYPE html>
   let hasAudio = false;
   let ms = null;
   let sb = null;
+  let msUrl = null;
+  let initChunk = null;
+  let initAppended = false;
+  let started = false;
+  let watchdogTimer = null;
   const queue = [];
+
+  const TARGET_LATENCY = 0.85;
+  const CATCHUP_SOFT = 1.45;
+  const CATCHUP_MED = 2.25;
+  const HARD_SEEK_LAG = 4.2;
 
   function syncAudioUi() {{
     if (!hasAudio) {{
@@ -1295,7 +1370,10 @@ _WATCH_HTML_TEMPLATE = """<!DOCTYPE html>
   syncBtn.onclick = () => {{
     try {{
       if (vid.buffered.length > 0) {{
-        vid.currentTime = Math.max(0, vid.buffered.end(vid.buffered.length - 1) - 0.12);
+        const bufStart = vid.buffered.start(0);
+        const end = vid.buffered.end(vid.buffered.length - 1);
+        vid.currentTime = Math.max(bufStart, end - 0.65);
+        vid.playbackRate = 1.0;
       }}
     }} catch (_e) {{}}
   }};
@@ -1304,13 +1382,80 @@ _WATCH_HTML_TEMPLATE = """<!DOCTYPE html>
     else stage.requestFullscreen().catch(() => {{}});
   }};
 
-  function flushQueue() {{
-    if (!sb || sb.updating || queue.length === 0) return;
+  function maintainPlayback() {{
+    if (ended || !vid || !vid.buffered || vid.buffered.length === 0) return;
     try {{
-      const chunk = queue.shift();
+      const bufStart = vid.buffered.start(0);
+      const end = vid.buffered.end(vid.buffered.length - 1);
+      if (!started) {{
+        vid.currentTime = Math.max(bufStart, end - TARGET_LATENCY);
+        started = true;
+        vid.playbackRate = 1.0;
+        vid.play().catch(() => {{}});
+        return;
+      }}
+      if (vid.currentTime < bufStart - 0.05) {{
+        vid.currentTime = Math.max(bufStart, end - TARGET_LATENCY);
+        vid.playbackRate = 1.0;
+      }} else if (vid.buffered.length > 1) {{
+        for (let i = 0; i < vid.buffered.length - 1; i++) {{
+          const rEnd = vid.buffered.end(i);
+          const nextStart = vid.buffered.start(i + 1);
+          if (vid.currentTime >= rEnd - 0.08 && vid.currentTime < nextStart) {{
+            vid.currentTime = nextStart + 0.02;
+            break;
+          }}
+        }}
+      }}
+      const lag = end - vid.currentTime;
+      if (lag > HARD_SEEK_LAG) {{
+        vid.currentTime = Math.max(bufStart, end - TARGET_LATENCY);
+        vid.playbackRate = 1.0;
+      }} else if (lag > CATCHUP_MED) {{
+        if (vid.playbackRate !== 1.08) vid.playbackRate = 1.08;
+      }} else if (lag > CATCHUP_SOFT) {{
+        if (vid.playbackRate !== 1.04) vid.playbackRate = 1.04;
+      }} else if (lag <= TARGET_LATENCY + 0.12 && vid.playbackRate !== 1.0) {{
+        vid.playbackRate = 1.0;
+      }}
+      if (vid.paused && !ended && vid.readyState >= 2) {{
+        vid.play().catch(() => {{}});
+      }}
+    }} catch (_e) {{}}
+  }}
+
+  vid.addEventListener("waiting", maintainPlayback);
+  vid.addEventListener("stalled", maintainPlayback);
+  watchdogTimer = setInterval(maintainPlayback, 250);
+
+  function flushQueue() {{
+    if (!sb || sb.updating) return;
+    if (initChunk && !initAppended) {{
+      initAppended = true;
+      try {{
+        sb.appendBuffer(initChunk);
+      }} catch (_err) {{
+        initAppended = false;
+      }}
+      return;
+    }}
+    if (queue.length === 0) return;
+    const chunk = queue.shift();
+    try {{
       sb.appendBuffer(chunk);
     }} catch (err) {{
-      statusEl.textContent = "Reintentando buffer...";
+      if (err && err.name === "QuotaExceededError") {{
+        queue.unshift(chunk);
+        try {{
+          if (vid.buffered.length > 0 && !sb.updating) {{
+            const s0 = vid.buffered.start(0);
+            const cut = Math.max(s0 + 0.5, vid.currentTime - 2.0);
+            if (cut > s0) sb.remove(s0, cut);
+          }}
+        }} catch (_e2) {{}}
+      }} else {{
+        statusEl.textContent = "Reintentando buffer...";
+      }}
     }}
   }}
 
@@ -1323,20 +1468,21 @@ _WATCH_HTML_TEMPLATE = """<!DOCTYPE html>
       return;
     }}
     ms = new MediaSource();
-    vid.src = URL.createObjectURL(ms);
+    if (msUrl) {{
+      try {{ URL.revokeObjectURL(msUrl); }} catch (_e) {{}}
+    }}
+    msUrl = URL.createObjectURL(ms);
+    vid.src = msUrl;
     ms.addEventListener("sourceopen", () => {{
       try {{
         sb = ms.addSourceBuffer(mime);
         sb.mode = "segments";
         sb.addEventListener("updateend", () => {{
+          maintainPlayback();
           try {{
             if (!sb.updating && vid.buffered.length > 0) {{
-              const end = vid.buffered.end(vid.buffered.length - 1);
-              if (end - vid.currentTime > 1.6) {{
-                vid.currentTime = Math.max(0, end - 0.15);
-              }}
-              const removeEnd = vid.currentTime - 3.0;
-              if (removeEnd > vid.buffered.start(0) + 1.0 && !sb.updating) {{
+              const removeEnd = vid.currentTime - 6.0;
+              if (removeEnd > vid.buffered.start(0) + 1.5) {{
                 sb.remove(0, removeEnd);
                 return;
               }}
@@ -1366,6 +1512,14 @@ _WATCH_HTML_TEMPLATE = """<!DOCTYPE html>
         if (!msg) return;
         if (msg.type === "reset") {{
           queue.length = 0;
+          initChunk = null;
+          initAppended = false;
+          started = false;
+          vid.playbackRate = 1.0;
+          if (msUrl) {{
+            try {{ URL.revokeObjectURL(msUrl); }} catch (_e) {{}}
+            msUrl = null;
+          }}
           ms = null;
           sb = null;
           vid.removeAttribute("src");
@@ -1389,14 +1543,23 @@ _WATCH_HTML_TEMPLATE = """<!DOCTYPE html>
           vid.play().catch(() => {{}});
         }} else if (msg.type === "ended") {{
           ended = true;
+          if (watchdogTimer) {{
+            clearInterval(watchdogTimer);
+            watchdogTimer = null;
+          }}
           liveBadge.textContent = "FINALIZADA";
           endedBox.style.display = "flex";
           statusEl.textContent = "Transmisión finalizada.";
         }}
         return;
       }}
-      queue.push(new Uint8Array(ev.data));
-      if (queue.length > 18) queue.splice(0, queue.length - 10);
+      const bin = new Uint8Array(ev.data);
+      if (!initChunk) {{
+        initChunk = bin;
+      }} else {{
+        queue.push(bin);
+        if (queue.length > 36) queue.splice(0, queue.length - 16);
+      }}
       flushQueue();
     }};
     ws.onclose = () => {{
@@ -1580,7 +1743,7 @@ class ScreenShareRelay:
         if not self._authorized(request):
             return web.Response(status=403, text="Token inválido.")
 
-        ws = web.WebSocketResponse(max_msg_size=1024 * 64)
+        ws = web.WebSocketResponse(max_msg_size=1024 * 64, heartbeat=20.0)
         await ws.prepare(request)
 
         try:
@@ -1594,7 +1757,7 @@ class ScreenShareRelay:
             await ws.close()
             return ws
 
-        q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=6)
+        q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=16)
         self._ws_queues.add(q)
         self._emit_viewer_stats()
 
@@ -1620,8 +1783,8 @@ class ScreenShareRelay:
                 }
             )
             await ws.send_bytes(self.splitter.init_segment)
-            if self.splitter.latest_fragment is not None:
-                await ws.send_bytes(self.splitter.latest_fragment)
+            for frag_init in self.splitter.recent_fragments:
+                await ws.send_bytes(frag_init)
 
             while not self._ended and not ws.closed:
                 get_task = asyncio.create_task(q.get())
@@ -1668,8 +1831,8 @@ class ScreenShareRelay:
                         }
                     )
                     await ws.send_bytes(self.splitter.init_segment)
-                    if self.splitter.latest_fragment is not None:
-                        await ws.send_bytes(self.splitter.latest_fragment)
+                    for frag_init in self.splitter.recent_fragments:
+                        await ws.send_bytes(frag_init)
                     continue
                 await ws.send_bytes(frag)
         except Exception:
@@ -1710,13 +1873,13 @@ class ScreenShareRelay:
         )
         await resp.prepare(request)
 
-        q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=6)
+        q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=16)
         self._http_queues.add(q)
         self._emit_viewer_stats()
         try:
             await resp.write(init_seg)
-            if self.splitter.latest_fragment is not None:
-                await resp.write(self.splitter.latest_fragment)
+            for frag_init in self.splitter.recent_fragments:
+                await resp.write(frag_init)
             while not self._ended:
                 frag = await q.get()
                 if frag is None or frag is _RESET_SENTINEL:

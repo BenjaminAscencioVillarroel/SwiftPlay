@@ -271,6 +271,7 @@ class FullscreenOverlayBar(QWidget):
         self._in_watch_later = False
         self._is_live_mode = False
         self._is_twitch = False
+        self._quality_changed_by_idx = False
         self._prev_volume = max(10, initial_volume)
 
         self.setWindowFlags(
@@ -362,10 +363,12 @@ class FullscreenOverlayBar(QWidget):
         btn_row.addWidget(self.speed_combo)
 
         self.quality_combo = QComboBox()
+        self.quality_combo.setToolTip("Calidad de video")
         for q in VALID_QUALITIES:
             self.quality_combo.addItem(q, q)
         self.quality_combo.setCurrentIndex(max(0, self.quality_combo.findData(initial_quality)))
         self.quality_combo.currentIndexChanged.connect(self._on_quality_combo)
+        self.quality_combo.activated.connect(self._on_quality_combo_activated)
         btn_row.addWidget(self.quality_combo)
 
         self.audio_only_btn = QPushButton(" Solo Audio")
@@ -583,9 +586,26 @@ class FullscreenOverlayBar(QWidget):
         if val is not None:
             self.speed_changed.emit(float(val))
 
+    def _reset_quality_idx_flag(self) -> None:
+        self._quality_changed_by_idx = False
+
     def _on_quality_combo(self) -> None:
         val = self.quality_combo.currentData()
         if val is not None:
+            self._quality_changed_by_idx = True
+            QTimer.singleShot(0, self._reset_quality_idx_flag)
+            if self.isVisible():
+                self._hide_timer.start(800)
+            self.quality_changed.emit(str(val))
+
+    def _on_quality_combo_activated(self, _idx: int = -1) -> None:
+        if self._quality_changed_by_idx:
+            self._quality_changed_by_idx = False
+            return
+        val = self.quality_combo.currentData()
+        if val is not None:
+            if self.isVisible():
+                self._hide_timer.start(800)
             self.quality_changed.emit(str(val))
 
     def _on_audio_only_toggled(self, checked: bool) -> None:
@@ -641,9 +661,23 @@ class FullscreenOverlayBar(QWidget):
     def set_quality_silent(self, quality: str) -> None:
         idx = self.quality_combo.findData(quality)
         if idx >= 0:
+            if self.quality_combo.currentIndex() != idx:
+                self._quality_changed_by_idx = False
             self.quality_combo.blockSignals(True)
             self.quality_combo.setCurrentIndex(idx)
             self.quality_combo.blockSignals(False)
+
+    def set_resolved_quality_info(self, requested: str, width: int = 0, height: int = 0) -> None:
+        if height > 0 and width > 0:
+            self.quality_combo.setToolTip(
+                f"Calidad de video ({requested} · reproduciendo {width}×{height})"
+            )
+        elif height > 0:
+            self.quality_combo.setToolTip(
+                f"Calidad de video ({requested} · reproduciendo {height}p)"
+            )
+        else:
+            self.quality_combo.setToolTip("Calidad de video")
 
     def set_audio_only_silent(self, audio_only: bool) -> None:
         self.audio_only_btn.blockSignals(True)
