@@ -45,7 +45,7 @@ from swiftplay.security import (  # noqa: E402
 )
 from swiftplay.session_state import SessionState, load_session_state, save_session_state  # noqa: E402
 from swiftplay.storage import LocalLibrary  # noqa: E402
-from swiftplay.themes import THEMES, build_stylesheet  # noqa: E402
+from swiftplay.themes import THEMES, build_custom_palette, build_stylesheet  # noqa: E402
 from swiftplay.thumb_cache import ThumbnailCache  # noqa: E402
 from swiftplay.kick_service import (  # noqa: E402
     KickService,
@@ -468,20 +468,49 @@ def test_storage_config_themes() -> None:
     for hx in expected_tokens:
         assert hx in qss, f"Falta color {hx} en tema matte_silver"
 
-    assert len(THEMES) >= 10, f"Se esperaban al menos 10 temas multitono, hay {len(THEMES)}"
+    assert len(THEMES) >= 12, f"Se esperaban al menos 12 temas combinados, hay {len(THEMES)}"
+    assert any(not p.is_light for p in THEMES.values()), "Debe haber paletas oscuras combinadas"
+    assert any(p.is_light for p in THEMES.values()), "Debe haber paletas claras combinadas"
     for tkey, pal in THEMES.items():
         distinct_shades = {pal.base, pal.surface1, pal.surface2, pal.active_bg, pal.accent}
-        assert len(distinct_shades) == 5, f"Tema {tkey} debe combinar tonos oscuros, medios y claros distintos"
+        assert len(distinct_shades) == 5, f"Tema {tkey} debe combinar tonos base, medios y secundarios distintos"
+        assert pal.tertiary.startswith("#") and pal.tertiary != pal.base, f"Falta Color 3 (tertiary) válido en {tkey}"
         tqss = build_stylesheet(tkey)
         assert tqss.count("{") == tqss.count("}"), f"QSS desbalanceado en tema {tkey}"
-        for tok in (pal.base, pal.surface2, pal.active_bg, pal.accent):
+        for tok in (pal.base, pal.surface2, pal.active_bg, pal.accent, pal.tertiary):
             assert tok in tqss, f"Falta tono {tok} en QSS de {tkey}"
+
+    cust_light = build_custom_palette("#F5F2EB", "#2563EB", "#EA580C")
+    cust_dark = build_custom_palette("#0D0F14", "#6366F1", "#F59E0B")
+    assert cust_light.is_light is True and cust_dark.is_light is False
+    cust_qss = build_stylesheet(
+        "custom",
+        notify_color="theme",
+        custom_base="#F5F2EB",
+        custom_secondary="#2563EB",
+        custom_tertiary="#EA580C",
+    )
+    assert cust_qss.count("{") == cust_qss.count("}")
+    for tok in ("#F5F2EB", "#2563EB", "#EA580C"):
+        assert tok in cust_qss, f"Falta color personalizado {tok} en QSS custom"
 
     with tempfile.TemporaryDirectory() as tmp_th:
         th_cfg_p = Path(tmp_th) / "theme_cfg.json"
-        th_cfg = AppConfig(theme="rose_sakura")
+        th_cfg = AppConfig(
+            theme="custom",
+            custom_theme_base="#F5F2EB",
+            custom_theme_secondary="#2563EB",
+            custom_theme_tertiary="#EA580C",
+        )
         save_config(th_cfg, th_cfg_p)
-        assert load_config(th_cfg_p).theme == "rose_sakura"
+        reloaded_th = load_config(th_cfg_p)
+        assert (
+            reloaded_th.theme == "custom"
+            and reloaded_th.custom_theme_base == "#F5F2EB"
+            and reloaded_th.custom_theme_secondary == "#2563EB"
+            and reloaded_th.custom_theme_tertiary == "#EA580C"
+        )
+        assert AppConfig(theme="sapphire_ocean").theme == "nordic_aurora"
         assert AppConfig(theme="tema_inexistente").theme == "matte_silver"
 
     assets_dir = Path(__file__).resolve().parents[1] / "assets"
@@ -2227,10 +2256,13 @@ def test_gui_and_libmpv_smoke(
             app.processEvents()
             finz_card = wp_pnl._cards.get("FINZ-1111")
             assert finz_card is not None
-            assert finz_card.subcards_box.isHidden(), "Al iniciar la card de persona debe estar colapsada"
+            assert not finz_card.subcards_box.isHidden(), "WatchParty estilo YouTube debe mostrarse activo por defecto"
             finz_card._on_header_clicked()
             app.processEvents()
-            assert not finz_card.subcards_box.isHidden(), "Al clickear debe expandir la grilla 2x2"
+            assert finz_card.subcards_box.isHidden(), "Al clickear la cabecera debe poder plegarse"
+            finz_card._on_header_clicked()
+            app.processEvents()
+            assert not finz_card.subcards_box.isHidden(), "Al volver a clickear debe expandir la grilla 2x2"
             from PySide6.QtWidgets import QGridLayout as _QGridLayout
             assert isinstance(finz_card.subcards_box.layout(), _QGridLayout)
             assert finz_card.subcards_box.layout().rowCount() == 2 and finz_card.subcards_box.layout().columnCount() == 2
@@ -2356,13 +2388,18 @@ def test_gui_and_libmpv_smoke(
                     ]
 
                     # Adjunto de archivo en UI + botón Reiniciar debajo de Ajustes + notificación con color de tema
-                    from swiftplay.main import build_restart_command
+                    from swiftplay.main import build_restart_command, build_updater_restart_command
 
                     nav_lay = win.nav_chats.parentWidget().layout()
                     assert nav_lay.indexOf(win.restart_btn) > nav_lay.indexOf(win.settings_btn)
                     assert nav_lay.indexOf(win.settings_btn) > nav_lay.indexOf(win.shortcuts_btn)
                     rcmd = build_restart_command(["--profile", "demo", "--quit"])
                     assert "launch_swiftplay.pyw" in rcmd[1] and "--quit" not in rcmd and "--profile" in rcmd
+                    ucmd, uflags = build_updater_restart_command([])
+                    assert ucmd[0].lower() == "cmd.exe" and ucmd[1] == "/c" and "Actualizar_Ruta.bat" in ucmd[2]
+                    assert (uflags & 0x00000010) != 0
+                    pcmd, _pflags = build_updater_restart_command(["--profile", "demo", "--quit"])
+                    assert "launch_swiftplay.pyw" in pcmd[1] and "--profile" in pcmd and "--quit" not in pcmd
 
                     win.discord_notif_toast.show_notification(
                         "Finz",
@@ -2372,7 +2409,7 @@ def test_gui_and_libmpv_smoke(
                         duration_ms=1500,
                     )
                     assert win.discord_notif_toast._use_theme_accent is True
-                    assert win.palette.accent.lower() in win.discord_notif_toast.header_lbl.styleSheet().lower()
+                    assert win.palette.tertiary.lower() in win.discord_notif_toast.header_lbl.styleSheet().lower()
                     win.discord_notif_toast.hide()
 
                     with tempfile.TemporaryDirectory() as ftmp:
@@ -3406,9 +3443,11 @@ def test_gui_and_libmpv_smoke(
             sd_check.theme_changed.connect(
                 lambda key, d=sd_check: (win.apply_theme(key), d.on_theme_applied(key))
             )
-            assert len(sd_check.theme_color_btns) >= 10
-            sd_check._on_theme_selected("rose_sakura")
-            assert win.cfg.theme == "rose_sakura" and win.palette.key == "rose_sakura"
+            assert len(sd_check.theme_color_btns) >= 12
+            sd_check._on_theme_selected("paper_cobalt")
+            assert win.cfg.theme == "paper_cobalt" and win.palette.key == "paper_cobalt" and win.palette.is_light is True
+            sd_check._on_theme_selected("custom")
+            assert win.cfg.theme == "custom" and win.palette.key == "custom"
             sd_check._on_theme_selected(orig_theme)
             assert win.cfg.theme == orig_theme and win.palette.key == orig_theme
 

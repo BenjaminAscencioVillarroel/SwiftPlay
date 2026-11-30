@@ -115,7 +115,9 @@ class LoadingShimmerBar(QWidget):
         h = float(max(1, self.height()))
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-        p.fillRect(self.rect(), QColor(255, 255, 255, 16))
+        bar_bg = QColor(self._accent)
+        bar_bg.setAlpha(24)
+        p.fillRect(self.rect(), bar_bg)
         bar_w = max(48.0, w * 0.34)
         cx = self._pos * w
         x0 = cx - bar_w * 0.5
@@ -302,7 +304,7 @@ class RoundedThumbWidget(QWidget):
         bg_color: str = "#121418",
         enable_hover_zoom: bool = False,
         enable_crossfade: bool = False,
-        enable_fade_in: bool = True,
+        enable_fade_in: bool = False,
         ambient_shadow: bool = False,
         accent_color: str = "#CFD5DF",
         parent: QWidget | None = None,
@@ -346,35 +348,14 @@ class RoundedThumbWidget(QWidget):
         self.update()
 
     def play_entrance(self) -> None:
-        if self._enter_anim is None:
-            anim = QVariantAnimation(self)
-            anim.setDuration(220)
-            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-            anim.setStartValue(0.0)
-            anim.setEndValue(1.0)
-            anim.valueChanged.connect(self._on_enter_val)
-            self._enter_anim = anim
-        self._enter_t = 0.0
-        self._enter_anim.stop()
-        self._enter_anim.start()
-        self.update()
+        self._enter_t = 1.0
 
     def _on_press_val(self, val: object) -> None:
         self._press_t = float(val)
         self.update()
 
     def trigger_press_feedback(self) -> None:
-        if self._press_anim is None:
-            anim = QVariantAnimation(self)
-            anim.setDuration(110)
-            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-            anim.setStartValue(1.0)
-            anim.setEndValue(0.0)
-            anim.valueChanged.connect(self._on_press_val)
-            self._press_anim = anim
-        self._press_t = 1.0
-        self._press_anim.stop()
-        self._press_anim.start()
+        self._press_t = 0.0
 
     def _on_bars_tick(self) -> None:
         self._bars_phase = (self._bars_phase + 1) % 6
@@ -413,16 +394,10 @@ class RoundedThumbWidget(QWidget):
         self.update()
 
     def _start_hover_anim(self, target: float) -> None:
-        if self._hover_anim is None:
-            anim = QVariantAnimation(self)
-            anim.setDuration(180)
-            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-            anim.valueChanged.connect(self._on_hover_val)
-            self._hover_anim = anim
-        self._hover_anim.stop()
-        self._hover_anim.setStartValue(self._hover_t)
-        self._hover_anim.setEndValue(float(target))
-        self._hover_anim.start()
+        val = float(target)
+        if self._hover_t != val:
+            self._hover_t = val
+            self.update()
 
     def _on_fade_val(self, val: object) -> None:
         self._fade_t = float(val)
@@ -1132,16 +1107,10 @@ class VideoGridCard(QFrame):
         self.update()
 
     def _start_card_hover_anim(self, target: float) -> None:
-        if self._card_hover_anim is None:
-            anim = QVariantAnimation(self)
-            anim.setDuration(150)
-            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-            anim.valueChanged.connect(self._on_card_hover_val)
-            self._card_hover_anim = anim
-        self._card_hover_anim.stop()
-        self._card_hover_anim.setStartValue(self._card_hover_t)
-        self._card_hover_anim.setEndValue(float(target))
-        self._card_hover_anim.start()
+        val = float(target)
+        if self._card_hover_t != val:
+            self._card_hover_t = val
+            self.update()
 
     def enterEvent(self, event) -> None:
         self._card_hovered = True
@@ -1354,16 +1323,10 @@ class MusicTileWidget(QFrame):
         self.update()
 
     def _start_card_hover_anim(self, target: float) -> None:
-        if self._card_hover_anim is None:
-            anim = QVariantAnimation(self)
-            anim.setDuration(150)
-            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-            anim.valueChanged.connect(self._on_card_hover_val)
-            self._card_hover_anim = anim
-        self._card_hover_anim.stop()
-        self._card_hover_anim.setStartValue(self._card_hover_t)
-        self._card_hover_anim.setEndValue(float(target))
-        self._card_hover_anim.start()
+        val = float(target)
+        if self._card_hover_t != val:
+            self._card_hover_t = val
+            self.update()
 
     def enterEvent(self, event) -> None:
         self._start_card_hover_anim(1.0)
@@ -1969,16 +1932,10 @@ class MusicRowWidget(QFrame):
         self.update()
 
     def _start_hover_anim(self, target: float) -> None:
-        if self._hover_anim is None:
-            anim = QVariantAnimation(self)
-            anim.setDuration(140)
-            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-            anim.valueChanged.connect(self._on_hover_val)
-            self._hover_anim = anim
-        self._hover_anim.stop()
-        self._hover_anim.setStartValue(self._hover_t)
-        self._hover_anim.setEndValue(float(target))
-        self._hover_anim.start()
+        val = float(target)
+        if self._hover_t != val:
+            self._hover_t = val
+            self.update()
 
     def enterEvent(self, event) -> None:
         self._start_hover_anim(1.0)
@@ -1995,7 +1952,9 @@ class MusicRowWidget(QFrame):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             painter.setPen(Qt.PenStyle.NoPen)
             if alpha > 0:
-                painter.setBrush(QColor(255, 255, 255, min(48, alpha)))
+                hi = QColor(self._palette.text)
+                hi.setAlpha(min(36, alpha))
+                painter.setBrush(hi)
                 painter.drawRoundedRect(QRectF(self.rect()), 8.0, 8.0)
             if self._is_current:
                 painter.setBrush(QColor(self._palette.accent))
@@ -2118,16 +2077,10 @@ class MusicAlbumCard(QFrame):
         self.update()
 
     def _start_hover_anim(self, target: float) -> None:
-        if self._hover_anim is None:
-            anim = QVariantAnimation(self)
-            anim.setDuration(150)
-            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-            anim.valueChanged.connect(self._on_hover_val)
-            self._hover_anim = anim
-        self._hover_anim.stop()
-        self._hover_anim.setStartValue(self._hover_t)
-        self._hover_anim.setEndValue(float(target))
-        self._hover_anim.start()
+        val = float(target)
+        if self._hover_t != val:
+            self._hover_t = val
+            self.update()
 
     def enterEvent(self, event) -> None:
         self._start_hover_anim(1.0)
@@ -2412,8 +2365,8 @@ class AnimatedToastWidget(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         bg = QColor(self._palette.surface2)
         bg.setAlpha(int(242 * self._alpha))
-        border = QColor(self._palette.accent)
-        border.setAlpha(int(175 * self._alpha))
+        border = QColor(self._palette.tertiary)
+        border.setAlpha(int(190 * self._alpha))
         painter.setPen(QPen(border, 1.0))
         painter.setBrush(bg)
         painter.drawRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), 10.0, 10.0)

@@ -34,6 +34,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QCheckBox,
+    QColorDialog,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -75,6 +76,7 @@ from swiftplay.themes import (
     apply_windows_dark_titlebar,
     get_notification_color,
     get_theme,
+    normalize_hex_color,
 )
 from swiftplay.thumb_cache import ThumbnailCache
 from swiftplay.ui.icons import render_icon
@@ -258,17 +260,19 @@ class _HotkeyCaptureEdit(QLineEdit):
 
 
 class _ThemeSwatchButton(QPushButton):
-    """Botón visual multitono para seleccionar la paleta de color de todo SwiftPlay."""
+    """Botón visual de 3 colores (Base · Secundario · Terciario) para seleccionar la paleta."""
 
     def __init__(self, spec: ThemePalette, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.spec = spec
         self._selected = False
-        self._hover_t = 0.0
-        self._hover_anim: QVariantAnimation | None = None
-        self.setFixedSize(134, 54)
+        self._hovered = False
+        self.setFixedSize(140, 56)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setToolTip(f"Paleta {spec.name}")
+        mode_tag = "Clara" if spec.is_light else "Oscura"
+        self.setToolTip(
+            f"{spec.name} ({mode_tag}) · Base {spec.base} · Sec {spec.accent} · Ter {spec.tertiary}"
+        )
 
     def set_selected(self, selected: bool) -> None:
         val = bool(selected)
@@ -276,28 +280,16 @@ class _ThemeSwatchButton(QPushButton):
             self._selected = val
             self.update()
 
-    def _on_hover_val(self, val: object) -> None:
-        self._hover_t = float(val)
-        self.update()
-
-    def _animate_hover(self, target: float) -> None:
-        if self._hover_anim is None:
-            anim = QVariantAnimation(self)
-            anim.setDuration(140)
-            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-            anim.valueChanged.connect(self._on_hover_val)
-            self._hover_anim = anim
-        self._hover_anim.stop()
-        self._hover_anim.setStartValue(self._hover_t)
-        self._hover_anim.setEndValue(float(target))
-        self._hover_anim.start()
-
     def enterEvent(self, event) -> None:  # noqa: ANN001
-        self._animate_hover(1.0)
+        if not self._hovered:
+            self._hovered = True
+            self.update()
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:  # noqa: ANN001
-        self._animate_hover(0.0)
+        if self._hovered:
+            self._hovered = False
+            self.update()
         super().leaveEvent(event)
 
     def paintEvent(self, _event) -> None:  # noqa: ANN001
@@ -309,27 +301,18 @@ class _ThemeSwatchButton(QPushButton):
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
         rect = QRectF(1.5, 1.5, w - 3.0, h - 3.0)
-        bg = QColor(self.spec.surface2 if self._selected else self.spec.surface1)
-        if self._hover_t > 0.01 and not self._selected:
-            hov = QColor(self.spec.surface2)
-            bg = QColor(
-                int(bg.red() + (hov.red() - bg.red()) * self._hover_t),
-                int(bg.green() + (hov.green() - bg.green()) * self._hover_t),
-                int(bg.blue() + (hov.blue() - bg.blue()) * self._hover_t),
-            )
+        bg = QColor(self.spec.surface2 if (self._selected or self._hovered) else self.spec.surface1)
         border_col = QColor(self.spec.accent if self._selected else self.spec.border_bright)
-        if not self._selected:
-            border_col.setAlpha(int(150 + 95 * self._hover_t))
         p.setBrush(bg)
         p.setPen(QPen(border_col, 2.0 if self._selected else 1.2))
         p.drawRoundedRect(rect, 10.0, 10.0)
 
-        # Barra de 4 tonos (base oscuro -> medio -> acento)
+        # Barra de 4 bloques: Color 1 Base | Superficie | Color 2 Secundario | Color 3 Terciario
         bar_x = 9.0
         bar_y = 9.0
         bar_w = w - (34.0 if self._selected else 18.0)
-        bar_h = 13.0
-        shades = (self.spec.base, self.spec.surface2, self.spec.active_bg, self.spec.accent)
+        bar_h = 14.0
+        shades = (self.spec.base, self.spec.surface2, self.spec.accent, self.spec.tertiary)
         seg_w = bar_w / float(len(shades))
         clip = QPainterPath()
         clip.addRoundedRect(QRectF(bar_x, bar_y, bar_w, bar_h), 4.5, 4.5)
@@ -341,16 +324,24 @@ class _ThemeSwatchButton(QPushButton):
             p.drawRect(QRectF(bar_x + idx * seg_w, bar_y, seg_w + 0.8, bar_h))
         p.restore()
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(QColor(255, 255, 255, 36), 0.8))
+        p.setPen(QPen(QColor(self.spec.border_bright), 0.9))
         p.drawRoundedRect(QRectF(bar_x, bar_y, bar_w, bar_h), 4.5, 4.5)
 
         if self._selected:
             cx = w - 15.0
-            cy = 15.5
+            cy = 16.0
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(self.spec.accent))
             p.drawEllipse(QRectF(cx - 6.5, cy - 6.5, 13.0, 13.0))
-            p.setPen(QPen(QColor(self.spec.accent_text), 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.setPen(
+                QPen(
+                    QColor(self.spec.accent_text),
+                    1.8,
+                    Qt.PenStyle.SolidLine,
+                    Qt.PenCapStyle.RoundCap,
+                    Qt.PenJoinStyle.RoundJoin,
+                )
+            )
             p.drawLine(int(cx - 3), int(cy), int(cx - 1), int(cy + 2))
             p.drawLine(int(cx - 1), int(cy + 2), int(cx + 3), int(cy - 2))
 
@@ -358,13 +349,21 @@ class _ThemeSwatchButton(QPushButton):
         font.setPointSizeF(9.0)
         font.setBold(self._selected)
         p.setFont(font)
-        p.setPen(QColor(self.spec.text if (self._selected or self._hover_t > 0.3) else self.spec.text2))
+        p.setPen(QColor(self.spec.text if (self._selected or self._hovered) else self.spec.text2))
         p.drawText(
-            QRectF(9.0, 27.0, w - 18.0, 20.0),
+            QRectF(9.0, 28.0, w - 18.0, 20.0),
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
             self.spec.name,
         )
         p.end()
+
+
+def _make_section_line() -> QFrame:
+    line = QFrame()
+    line.setObjectName("SettingsSectionLine")
+    line.setFrameShape(QFrame.Shape.HLine)
+    line.setFixedHeight(1)
+    return line
 
 
 class SettingsDialog(QDialog):
@@ -405,10 +404,11 @@ class SettingsDialog(QDialog):
         self._pool = QThreadPool(self)
         self._active_tasks: set[_WorkerSignals] = set()
         self._login_cancel: threading.Event | None = None
+        self._picking_color: bool = False
         self._profile_avatar_url = ""
 
         self.setWindowTitle("Ajustes — SwiftPlay")
-        self.resize(640, 520)
+        self.resize(660, 560)
         self.setModal(True)
 
         root = QVBoxLayout(self)
@@ -452,11 +452,18 @@ class SettingsDialog(QDialog):
         self._ram_timer.start()
         self._refresh_ram_label()
         self._refresh_session_status()
-        apply_windows_dark_titlebar(int(self.winId()), get_theme(self.cfg.theme).base)
+        cur_pal = get_theme(
+            self.cfg.theme,
+            custom_base=self.cfg.custom_theme_base,
+            custom_secondary=self.cfg.custom_theme_secondary,
+            custom_tertiary=self.cfg.custom_theme_tertiary,
+        )
+        apply_windows_dark_titlebar(int(self.winId()), cur_pal.base, is_light=cur_pal.is_light)
         self._outside_filter = OutsideClickDismissFilter(
             self,
             should_ignore_deactivate=lambda: (
-                self._login_cancel is not None and not self._login_cancel.is_set()
+                self._picking_color
+                or (self._login_cancel is not None and not self._login_cancel.is_set())
             ),
         )
 
@@ -585,10 +592,10 @@ class SettingsDialog(QDialog):
         lay.setContentsMargins(12, 12, 12, 12)
         lay.setSpacing(12)
 
-        acc_card = QFrame()
-        acc_card.setObjectName("MediaCard")
+        acc_card = QWidget()
+        acc_card.setObjectName("TransparentBox")
         acc_lay = QHBoxLayout(acc_card)
-        acc_lay.setContentsMargins(14, 12, 14, 12)
+        acc_lay.setContentsMargins(2, 4, 2, 6)
         acc_lay.setSpacing(12)
 
         self.acc_avatar_lbl = QLabel()
@@ -659,7 +666,12 @@ class SettingsDialog(QDialog):
         return w
 
     def _refresh_session_status(self) -> None:
-        pal = get_theme(self.cfg.theme)
+        pal = get_theme(
+            self.cfg.theme,
+            custom_base=self.cfg.custom_theme_base,
+            custom_secondary=self.cfg.custom_theme_secondary,
+            custom_tertiary=self.cfg.custom_theme_tertiary,
+        )
         has_sess = has_saved_session()
         prof = load_account_profile() if has_sess else None
 
@@ -813,41 +825,98 @@ class SettingsDialog(QDialog):
         lay.setContentsMargins(8, 8, 8, 8)
         lay.setSpacing(12)
 
-        theme_card = QFrame()
-        theme_card.setObjectName("MediaCard")
-        tc_lay = QVBoxLayout(theme_card)
-        tc_lay.setContentsMargins(14, 10, 14, 12)
-        tc_lay.setSpacing(8)
-
         tc_hdr = QHBoxLayout()
-        tc_title = QLabel("Apariencia del sistema (12 paletas multitono)")
-        tc_title.setStyleSheet("font-size: 13px; font-weight: 700;")
+        tc_title = QLabel("Apariencia del sistema (Paletas de 3 colores: Base · Secundario · Terciario)")
+        tc_title.setStyleSheet("font-size: 13.5px; font-weight: 700;")
         tc_hdr.addWidget(tc_title, 1)
-        self.theme_active_lbl = QLabel(get_theme(self.cfg.theme).name)
+        cur_spec = get_theme(
+            self.cfg.theme,
+            custom_base=self.cfg.custom_theme_base,
+            custom_secondary=self.cfg.custom_theme_secondary,
+            custom_tertiary=self.cfg.custom_theme_tertiary,
+        )
+        self.theme_active_lbl = QLabel(cur_spec.name)
         self.theme_active_lbl.setObjectName("DeckTag")
         tc_hdr.addWidget(self.theme_active_lbl)
-        tc_lay.addLayout(tc_hdr)
+        lay.addLayout(tc_hdr)
 
         tc_hint = QLabel(
-            "Cada paleta combina tonos profundos, medios y claros de su familia cromática en toda la aplicación."
+            "Elige una paleta combinada (clara u oscura) o arma tu propia combinación de Color 1 (Base), "
+            "Color 2 (Interacción) y Color 3 (Acentos y avisos)."
         )
         tc_hint.setObjectName("MutedLabel")
         tc_hint.setWordWrap(True)
-        tc_lay.addWidget(tc_hint)
+        lay.addWidget(tc_hint)
 
-        sw_grid = QGridLayout()
-        sw_grid.setContentsMargins(0, 2, 0, 0)
-        sw_grid.setSpacing(8)
         self.theme_color_btns: dict[str, _ThemeSwatchButton] = {}
-        for idx, (tkey, tspec) in enumerate(THEMES.items()):
+
+        dark_lbl = QLabel("Paletas Oscuras Combinadas")
+        dark_lbl.setObjectName("SectionHeader")
+        lay.addWidget(dark_lbl)
+        dark_grid = QGridLayout()
+        dark_grid.setContentsMargins(0, 2, 0, 2)
+        dark_grid.setSpacing(8)
+        dark_items = [(k, s) for k, s in THEMES.items() if not s.is_light]
+        for idx, (tkey, tspec) in enumerate(dark_items):
             btn = _ThemeSwatchButton(tspec)
             btn.clicked.connect(lambda _c=False, k=tkey: self._on_theme_selected(k))
             self.theme_color_btns[tkey] = btn
             r, c = divmod(idx, 4)
-            sw_grid.addWidget(btn, r, c)
-        tc_lay.addLayout(sw_grid)
+            dark_grid.addWidget(btn, r, c)
+        lay.addLayout(dark_grid)
+
+        light_lbl = QLabel("Paletas Claras Combinadas")
+        light_lbl.setObjectName("SectionHeader")
+        lay.addWidget(light_lbl)
+        light_grid = QGridLayout()
+        light_grid.setContentsMargins(0, 2, 0, 2)
+        light_grid.setSpacing(8)
+        light_items = [(k, s) for k, s in THEMES.items() if s.is_light]
+        for idx, (tkey, tspec) in enumerate(light_items):
+            btn = _ThemeSwatchButton(tspec)
+            btn.clicked.connect(lambda _c=False, k=tkey: self._on_theme_selected(k))
+            self.theme_color_btns[tkey] = btn
+            r, c = divmod(idx, 4)
+            light_grid.addWidget(btn, r, c)
+        lay.addLayout(light_grid)
+
+        # Personalización libre de 3 colores
+        cust_lbl = QLabel("Personalización libre (3 Colores)")
+        cust_lbl.setObjectName("SectionHeader")
+        lay.addWidget(cust_lbl)
+
+        cust_row = QHBoxLayout()
+        cust_row.setSpacing(8)
+        self.custom_base_btn = QPushButton("1. Base (Fondo)")
+        self.custom_secondary_btn = QPushButton("2. Secundario (Botones)")
+        self.custom_tertiary_btn = QPushButton("3. Terciario (Acentos)")
+        for btn, attr, title in (
+            (self.custom_base_btn, "custom_theme_base", "Elige Color 1: Base / Fondo general"),
+            (self.custom_secondary_btn, "custom_theme_secondary", "Elige Color 2: Secundario / Botones"),
+            (self.custom_tertiary_btn, "custom_theme_tertiary", "Elige Color 3: Terciario / Avisos y etiquetas"),
+        ):
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setMinimumHeight(32)
+            btn.clicked.connect(
+                lambda _c=False, a=attr, t=title: self._pick_custom_theme_color(a, t)
+            )
+            cust_row.addWidget(btn, 1)
+
+        self.custom_apply_btn = QPushButton("Usar")
+        self.custom_apply_btn.setObjectName("PillBtn")
+        self.custom_apply_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.custom_apply_btn.clicked.connect(lambda: self._on_theme_selected("custom"))
+        cust_row.addWidget(self.custom_apply_btn)
+
+        self.custom_reset_btn = QPushButton("Reset")
+        self.custom_reset_btn.setObjectName("PillBtn")
+        self.custom_reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.custom_reset_btn.clicked.connect(self._reset_custom_theme_colors)
+        cust_row.addWidget(self.custom_reset_btn)
+        lay.addLayout(cust_row)
+
         self._refresh_theme_swatches()
-        lay.addWidget(theme_card)
+        lay.addWidget(_make_section_line())
 
         self.startup_check = QCheckBox("Abrir SwiftPlay al iniciar Windows (en YouTube)")
         self.startup_check.setChecked(is_startup_enabled() or self.cfg.start_with_windows)
@@ -861,10 +930,10 @@ class SettingsDialog(QDialog):
         self.tray_check.toggled.connect(self._on_tray_toggled)
         lay.addWidget(self.tray_check)
 
-        ram_box = QFrame()
-        ram_box.setObjectName("MediaCard")
-        ram_lay = QHBoxLayout(ram_box)
-        ram_lay.setContentsMargins(12, 10, 12, 10)
+        lay.addWidget(_make_section_line())
+
+        ram_lay = QHBoxLayout()
+        ram_lay.setContentsMargins(0, 4, 0, 4)
         self.ram_lbl = QLabel("RAM activa: -- MB  ·  Privada: -- MB")
         self.ram_lbl.setStyleSheet("font-size: 14px; font-weight: 600;")
         ram_lay.addWidget(self.ram_lbl)
@@ -878,7 +947,7 @@ class SettingsDialog(QDialog):
         self.trim_ram_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.trim_ram_btn.clicked.connect(self._on_trim_memory_clicked)
         ram_lay.addWidget(self.trim_ram_btn)
-        lay.addWidget(ram_box)
+        lay.addLayout(ram_lay)
 
         ram_path_lbl = QLabel(f"Registro histórico de RAM: {RAM_LOG_PATH}")
         ram_path_lbl.setObjectName("MutedLabel")
@@ -909,25 +978,84 @@ class SettingsDialog(QDialog):
         scroll.setWidget(w)
         return scroll
 
+    def _refresh_custom_color_swatches(self) -> None:
+        if not hasattr(self, "custom_base_btn"):
+            return
+        cur_is_custom = self.cfg.theme == "custom"
+        for btn, attr, label in (
+            (self.custom_base_btn, "custom_theme_base", "1. Base"),
+            (self.custom_secondary_btn, "custom_theme_secondary", "2. Sec."),
+            (self.custom_tertiary_btn, "custom_theme_tertiary", "3. Terc."),
+        ):
+            hx = normalize_hex_color(getattr(self.cfg, attr, "#111318"))
+            c = QColor(hx)
+            lum = (0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()) / 255.0
+            fg = "#0B0C0E" if lum > 0.55 else "#F8FAFC"
+            btn.setText(f"{label}: {hx}")
+            btn.setStyleSheet(
+                f"QPushButton {{ background-color: {hx}; color: {fg}; "
+                f"border: 1px solid rgba(128,128,128,110); border-radius: 9px; "
+                "padding: 5px 8px; font-size: 11.5px; font-weight: 700; }}"
+            )
+        if hasattr(self, "custom_apply_btn"):
+            self.custom_apply_btn.setProperty("active", "true" if cur_is_custom else "false")
+            self.custom_apply_btn.style().unpolish(self.custom_apply_btn)
+            self.custom_apply_btn.style().polish(self.custom_apply_btn)
+
+    def _pick_custom_theme_color(self, attr: str, title: str) -> None:
+        cur_hex = normalize_hex_color(getattr(self.cfg, attr, "#111318"))
+        self._picking_color = True
+        try:
+            chosen = QColorDialog.getColor(QColor(cur_hex), self, title)
+        finally:
+            self._picking_color = False
+        if not chosen.isValid():
+            return
+        setattr(self.cfg, attr, chosen.name().upper())
+        self._on_theme_selected("custom")
+
+    def _reset_custom_theme_colors(self) -> None:
+        self.cfg.custom_theme_base = "#111318"
+        self.cfg.custom_theme_secondary = "#6366F1"
+        self.cfg.custom_theme_tertiary = "#F59E0B"
+        self._on_theme_selected("custom")
+
     def _refresh_theme_swatches(self) -> None:
-        cur = get_theme(self.cfg.theme)
+        cur = get_theme(
+            self.cfg.theme,
+            custom_base=self.cfg.custom_theme_base,
+            custom_secondary=self.cfg.custom_theme_secondary,
+            custom_tertiary=self.cfg.custom_theme_tertiary,
+        )
         if hasattr(self, "theme_active_lbl"):
             self.theme_active_lbl.setText(cur.name)
         for tkey, btn in getattr(self, "theme_color_btns", {}).items():
             btn.set_selected(tkey == cur.key)
+        self._refresh_custom_color_swatches()
 
     def _on_theme_selected(self, theme_key: str) -> None:
-        spec = get_theme(theme_key)
+        spec = get_theme(
+            theme_key,
+            custom_base=self.cfg.custom_theme_base,
+            custom_secondary=self.cfg.custom_theme_secondary,
+            custom_tertiary=self.cfg.custom_theme_tertiary,
+        )
         self.cfg.theme = spec.key
         save_config(self.cfg)
         self._refresh_theme_swatches()
-        apply_windows_dark_titlebar(int(self.winId()), spec.base)
+        apply_windows_dark_titlebar(int(self.winId()), spec.base, is_light=spec.is_light)
         self.theme_changed.emit(spec.key)
 
     def on_theme_applied(self, theme_key: str) -> None:
-        spec = get_theme(theme_key)
+        spec = get_theme(
+            theme_key,
+            custom_base=self.cfg.custom_theme_base,
+            custom_secondary=self.cfg.custom_theme_secondary,
+            custom_tertiary=self.cfg.custom_theme_tertiary,
+        )
         self._refresh_theme_swatches()
-        apply_windows_dark_titlebar(int(self.winId()), spec.base)
+        self._refresh_notify_color_swatches()
+        apply_windows_dark_titlebar(int(self.winId()), spec.base, is_light=spec.is_light)
         self._refresh_session_status()
         for test_btn in getattr(self, "discord_sound_test_btns", {}).values():
             test_btn.setIcon(render_icon("play", spec.text, 11))
@@ -962,15 +1090,8 @@ class SettingsDialog(QDialog):
             self._tab_fade_target = None
 
     def _on_tab_changed(self, _index: int) -> None:
-        w = self.tabs.currentWidget()
-        if w is None or not self.isVisible():
-            return
+        # Cambio 100% instantáneo (0 ms) sin QGraphicsOpacityEffect.
         self._stop_tab_fade()
-        eff = QGraphicsOpacityEffect(w)
-        eff.setOpacity(0.65)
-        w.setGraphicsEffect(eff)
-        self._tab_fade_target = w
-        self._tab_fade_anim.start()
 
     # --- Tab 4: Discord (DPAPI) ---
 
@@ -1137,6 +1258,13 @@ class SettingsDialog(QDialog):
             sw.clicked.connect(lambda _c=False, k=ckey: self._on_notify_color_selected(k))
             self.discord_notify_color_btns[ckey] = sw
             color_row.addWidget(sw)
+
+        self.discord_notify_theme_btn = QPushButton("Color 3 paleta")
+        self.discord_notify_theme_btn.setObjectName("PillBtn")
+        self.discord_notify_theme_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.discord_notify_theme_btn.setToolTip("Usar automáticamente el Color 3 (Terciario) de tu paleta activa")
+        self.discord_notify_theme_btn.clicked.connect(lambda: self._on_notify_color_selected("theme"))
+        color_row.addWidget(self.discord_notify_theme_btn)
         self._refresh_notify_color_swatches()
 
         color_row.addStretch()
@@ -1245,7 +1373,13 @@ class SettingsDialog(QDialog):
             test_btn = QPushButton()
             test_btn.setObjectName("IconBtn")
             test_btn.setFixedSize(26, 26)
-            test_btn.setIcon(render_icon("play", "#F1F3F6", 11))
+            _init_pal = get_theme(
+                self.cfg.theme,
+                custom_base=self.cfg.custom_theme_base,
+                custom_secondary=self.cfg.custom_theme_secondary,
+                custom_tertiary=self.cfg.custom_theme_tertiary,
+            )
+            test_btn.setIcon(render_icon("play", _init_pal.text, 11))
             test_btn.setToolTip(f"Probar sonido: {ev_label}")
             test_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             test_btn.clicked.connect(lambda _c=False, k=ev_id: self._on_test_discord_sound(k))
@@ -1525,12 +1659,18 @@ class SettingsDialog(QDialog):
         self.discord_hotkeys_changed.emit()
 
     def update_discord_hotkey_statuses(self, statuses: dict[str, str]) -> None:
+        pal = get_theme(
+            self.cfg.theme,
+            custom_base=self.cfg.custom_theme_base,
+            custom_secondary=self.cfg.custom_theme_secondary,
+            custom_tertiary=self.cfg.custom_theme_tertiary,
+        )
         labels = {
-            "global_hook": ("Activo · Prioridad máxima", "color: #4ADE80; font-weight: 600;"),
-            "global_os": ("Activo · Global", "color: #93C5FD; font-weight: 600;"),
+            "global_hook": ("Activo · Prioridad máxima", f"color: {pal.success}; font-weight: 600;"),
+            "global_os": ("Activo · Global", f"color: {pal.accent}; font-weight: 600;"),
             "disabled": ("Desactivado", ""),
-            "conflict": ("Conflicto con otra app", "color: #F87171;"),
-            "invalid": ("Tecla inválida", "color: #FBBF24;"),
+            "conflict": ("Conflicto con otra app", f"color: {pal.danger};"),
+            "invalid": ("Tecla inválida", f"color: {pal.tertiary};"),
         }
         for key, st_lbl in self._hk_status_labels.items():
             raw_st = str(statuses.get(key) or "disabled")
@@ -1703,19 +1843,37 @@ class SettingsDialog(QDialog):
         self.discord_ui_settings_changed.emit()
 
     def _refresh_notify_color_swatches(self) -> None:
-        cur = get_notification_color(self.cfg.discord_notify_color).key
+        pal = get_theme(
+            self.cfg.theme,
+            custom_base=self.cfg.custom_theme_base,
+            custom_secondary=self.cfg.custom_theme_secondary,
+            custom_tertiary=self.cfg.custom_theme_tertiary,
+        )
+        cur = get_notification_color(self.cfg.discord_notify_color, palette=pal).key
         for ckey, btn in getattr(self, "discord_notify_color_btns", {}).items():
             cspec = NOTIFICATION_COLORS[ckey]
             is_sel = ckey == cur
-            border_css = "2px solid #F1F3F6" if is_sel else "1px solid rgba(255, 255, 255, 55)"
+            border_css = (
+                f"2px solid {pal.text}" if is_sel else f"1px solid {pal.border_bright}"
+            )
             btn.setStyleSheet(
                 f"QPushButton {{ background-color: {cspec.badge_bg}; border: {border_css}; "
                 f"border-radius: 11px; padding: 0px; }}"
                 f"QPushButton:hover {{ border: 2px solid {cspec.hover_border}; }}"
             )
+        if hasattr(self, "discord_notify_theme_btn"):
+            self.discord_notify_theme_btn.setProperty("active", "true" if cur == "theme" else "false")
+            self.discord_notify_theme_btn.style().unpolish(self.discord_notify_theme_btn)
+            self.discord_notify_theme_btn.style().polish(self.discord_notify_theme_btn)
 
     def _on_notify_color_selected(self, color_key: str) -> None:
-        spec = get_notification_color(color_key)
+        pal = get_theme(
+            self.cfg.theme,
+            custom_base=self.cfg.custom_theme_base,
+            custom_secondary=self.cfg.custom_theme_secondary,
+            custom_tertiary=self.cfg.custom_theme_tertiary,
+        )
+        spec = get_notification_color(color_key, palette=pal)
         self.cfg.discord_notify_color = spec.key
         save_config(self.cfg)
         self._refresh_notify_color_swatches()

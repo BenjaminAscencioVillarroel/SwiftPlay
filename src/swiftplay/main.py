@@ -21,6 +21,7 @@ from swiftplay.paths import (
     LAUNCH_SCRIPT_PATH,
     PROFILE_NAME,
     RESTART_EXIT_CODE,
+    UPDATER_BAT_PATH,
 )
 from swiftplay.ui.main_window import MainWindow
 from swiftplay.windows_os import (
@@ -63,6 +64,27 @@ def build_restart_command(argv: Sequence[str] | None = None) -> list[str]:
     if LAUNCH_SCRIPT_PATH.exists():
         return [str(exe_path), str(LAUNCH_SCRIPT_PATH), *kept_args]
     return [str(exe_path), "-m", "swiftplay.main", *kept_args]
+
+
+def build_updater_restart_command(argv: Sequence[str] | None = None) -> tuple[list[str], int]:
+    """Ejecuta Actualizar_Ruta.bat al reiniciar (o relanza directo en perfiles aislados)."""
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    has_profile_arg = any(
+        str(a or "").strip() == "--profile" or str(a or "").strip().startswith("--profile=")
+        for a in raw_args
+    )
+    if sys.platform == "win32" and not has_profile_arg and not IS_ISOLATED_PROFILE and UPDATER_BAT_PATH.is_file():
+        flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
+        )
+        return (["cmd.exe", "/c", str(UPDATER_BAT_PATH)], flags)
+
+    flags = 0
+    if sys.platform == "win32":
+        flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
+        )
+    return (build_restart_command(raw_args), flags)
 
 
 def _parse_initial_page(argv: list[str]) -> int | None:
@@ -144,12 +166,7 @@ def main() -> int:
     QLocalServer.removeServer(IPC_SERVER_NAME)
 
     if exit_code == RESTART_EXIT_CODE:
-        cmd = build_restart_command(sys.argv[1:])
-        flags = 0
-        if sys.platform == "win32":
-            flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(
-                subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
-            )
+        cmd, flags = build_updater_restart_command(sys.argv[1:])
         try:
             subprocess.Popen(
                 cmd,

@@ -14,6 +14,15 @@ Chronological log of major milestones and design changes for AI context continui
 
 ---
 
+## 2026-11-29 (3) — Remake Visual 3-Colores (Claro/Oscuro/Custom), Fluidez 0ms, WatchParty Estilo YouTube y Botón Reiniciar-Actualizar
+- **Files:** `src/swiftplay/paths.py`, `src/swiftplay/main.py`, `src/swiftplay/themes.py`, `src/swiftplay/config.py`, `src/swiftplay/ui/main_window.py`, `src/swiftplay/ui/widgets.py`, `src/swiftplay/ui/watchparty_panel.py`, `src/swiftplay/ui/watchparty_chat_panel.py`, `src/swiftplay/ui/discord_panel.py`, `src/swiftplay/ui/discord_notification.py`, `src/swiftplay/ui/settings_dialog.py`, `scripts/verify_swiftplay.py`
+- **Changes / Decisions:**
+  - **Botón Reiniciar con función `Actualizar_Ruta.bat` (`paths.py`, `main.py`, `main_window.py`):** Se añadió `UPDATER_BAT_PATH` y `build_updater_restart_command(...)` para que al pulsar **Reiniciar** en el perfil principal se ejecute `Actualizar_Ruta.bat` en consola nueva (`CREATE_NEW_CONSOLE`), realizando `git pull`, `uv sync`, descarga de binarios faltantes y relanzamiento limpio (preservando relanzado directo en sesiones aisladas `--profile`).
+  - **Motor semántico de 3 colores (`themes.py`, `config.py`):** Color 1 (`base`/superficies/texto adaptado claro u oscuro), Color 2 (`accent`/interacción/sliders/tabs) y Color 3 (`tertiary`/etiquetas, atajos, toast, badges WatchParty y opción `"theme"` en notificaciones). Incluye 14 paletas combinadas (8 oscuras + 6 claras) y `build_custom_palette(...)` para el modo personalizado libre (`custom_theme_base`, `custom_theme_secondary`, `custom_theme_tertiary`) + soporte de barra de título DWM clara/oscura en Windows.
+  - **Fluidez instantánea (`main_window.py`, `widgets.py`, `discord_panel.py`, `settings_dialog.py`):** Eliminación de `QGraphicsOpacityEffect` (fades de 130–190 ms por CPU) en cambio de página, canal y pestaña, salto inmediato del indicador lateral y eliminación de animaciones concurrentes por miniatura (`enable_fade_in=False`, hover/press en `0 ms`), reemplazando colores oscuros fijos por tokens de paleta.
+  - **Rediseño WatchParty estilo YouTube y chrome plano (`watchparty_panel.py`, `watchparty_chat_panel.py`, `themes.py`):** Eliminación de bordes anidados de cards dentro de cards; `_WatchPartySubCard` ahora muestra miniatura 16:9 directa + plataforma + título + subtítulo en fila limpia, clickable en 1 clic, y grilla 2×2 siempre activa por defecto; separadores finos de `1 px` en Ajustes y paneles.
+- **Verified:** `py_compile`, `scripts/verify_swiftplay.py` `[1/6]`–`[6/6]`.
+
 ## 2026-11-29 (2) — Estabilidad Discord Voz, Fluidez Stream/YouTube, Chats en Vivo y WatchParty 2×2 Kick
 - **Files:** `src/swiftplay/discord_worker.py`, `src/swiftplay/discord_service.py`, `src/swiftplay/screen_share_worker.py`, `src/swiftplay/player.py`, `src/swiftplay/ytdlp_worker.py`, `src/swiftplay/youtube_service.py`, `src/swiftplay/ui/watchparty_chat_panel.py`, `src/swiftplay/ui/watchparty_panel.py`, `src/swiftplay/ui/main_window.py`, `watchparty_relay/src/index.js`, `scripts/verify_swiftplay.py`
 - **Changes / Decisions:**

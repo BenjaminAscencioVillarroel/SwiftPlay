@@ -571,23 +571,23 @@ class WatchPartyChatPanel(QWidget):
             if self._server_supports_dm is False:
                 self.status_pill.setText("Servidor desactualizado")
                 self.status_pill.setStyleSheet(
-                    f"color: #FACC15; background: {self.palette.surface2};"
+                    f"color: {self.palette.tertiary}; background: {self.palette.surface2};"
                 )
             else:
                 self.status_pill.setText("● En línea")
                 self.status_pill.setStyleSheet(
-                    f"color: #4ADE80; background: {self.palette.surface2};"
+                    f"color: {self.palette.success}; background: {self.palette.surface2};"
                 )
         elif self._conn_state == "connecting":
             self.status_pill.setText("Conectando...")
             self.status_pill.setStyleSheet(
-                f"color: #FACC15; background: {self.palette.surface2};"
+                f"color: {self.palette.tertiary}; background: {self.palette.surface2};"
             )
         else:
             txt = f"Sin conexión ({self._conn_detail})" if self._conn_detail else "Sin conexión"
             self.status_pill.setText(txt[:44])
             self.status_pill.setStyleSheet(
-                f"color: #F87171; background: {self.palette.surface2};"
+                f"color: {self.palette.danger}; background: {self.palette.surface2};"
             )
 
         show_warn = bool(self._conn_state == "connected" and self._server_supports_dm is False)
@@ -764,9 +764,11 @@ class WatchPartyChatPanel(QWidget):
         meta_lay = QHBoxLayout()
         meta_lay.setContentsMargins(0, 0, 0, 0)
         meta_lay.setSpacing(8)
+        self_txt = self.palette.active_text or self.palette.text
+        bubble_txt = self_txt if is_self else self.palette.text
         author_lbl = QLabel(sender_name)
         author_lbl.setStyleSheet(
-            f"font-size: 11px; font-weight: 700; color: {self.palette.accent if is_self else self.palette.text}; "
+            f"font-size: 11px; font-weight: 700; color: {self_txt if is_self else self.palette.accent}; "
             "background: transparent;"
         )
         meta_lay.addWidget(author_lbl)
@@ -842,7 +844,9 @@ class WatchPartyChatPanel(QWidget):
             body_lbl = QLabel(content)
             body_lbl.setWordWrap(True)
             body_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            body_lbl.setStyleSheet("font-size: 12.5px; background: transparent;")
+            body_lbl.setStyleSheet(
+                f"font-size: 12.5px; color: {bubble_txt}; background: transparent;"
+            )
             bubble_lay.addWidget(body_lbl)
 
         status_lbl: QLabel | None = None
@@ -1001,7 +1005,9 @@ class WatchPartyChatPanel(QWidget):
         lbl.setText(str(status_text or ""))
         lbl.setVisible(bool(status_text))
         if is_error:
-            lbl.setStyleSheet("font-size: 10px; color: #F87171; background: transparent;")
+            lbl.setStyleSheet(
+                f"font-size: 10px; color: {self.palette.danger}; background: transparent;"
+            )
         else:
             lbl.setStyleSheet(
                 f"font-size: 10px; color: {self.palette.text2}; background: transparent;"

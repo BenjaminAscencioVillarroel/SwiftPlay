@@ -1,10 +1,63 @@
-"""Paleta unificada Grafito Oscuro y Plateado Mate de SwiftPlay + QSS."""
+"""Motor de temas de 3 colores (Base, Secundario, Terciario) + QSS limpio de SwiftPlay."""
 
 from __future__ import annotations
 
 import ctypes
+import re
 import sys
 from dataclasses import dataclass
+
+_HEX_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+
+
+def normalize_hex_color(value: str, fallback: str = "#111318") -> str:
+    raw = str(value or "").strip()
+    if raw and not raw.startswith("#") and len(raw) == 6:
+        raw = "#" + raw
+    if _HEX_RE.match(raw):
+        return raw.upper()
+    fb = str(fallback or "#111318").strip()
+    return fb.upper() if _HEX_RE.match(fb) else "#111318"
+
+
+def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
+    c = normalize_hex_color(hex_color).lstrip("#")
+    return int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16)
+
+
+def _rgb_to_hex(r: float, g: float, b: float) -> str:
+    ri = max(0, min(255, int(round(r))))
+    gi = max(0, min(255, int(round(g))))
+    bi = max(0, min(255, int(round(b))))
+    return f"#{ri:02X}{gi:02X}{bi:02X}"
+
+
+def _mix_hex(hex_a: str, hex_b: str, t: float) -> str:
+    ratio = max(0.0, min(1.0, float(t)))
+    r1, g1, b1 = _hex_to_rgb(hex_a)
+    r2, g2, b2 = _hex_to_rgb(hex_b)
+    return _rgb_to_hex(
+        r1 + (r2 - r1) * ratio,
+        g1 + (g2 - g1) * ratio,
+        b1 + (b2 - b1) * ratio,
+    )
+
+
+def _relative_luminance(hex_color: str) -> float:
+    r8, g8, b8 = _hex_to_rgb(hex_color)
+    channels = []
+    for c in (r8 / 255.0, g8 / 255.0, b8 / 255.0):
+        channels.append(c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4)
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+
+
+def _contrast_text(bg_hex: str) -> str:
+    return "#0B0C0E" if _relative_luminance(bg_hex) > 0.42 else "#F8FAFC"
+
+
+def _hex_to_rgba(hex_color: str, alpha: int) -> str:
+    r, g, b = _hex_to_rgb(hex_color)
+    return f"rgba({r}, {g}, {b}, {max(0, min(255, int(alpha)))})"
 
 
 @dataclass(frozen=True)
@@ -36,6 +89,25 @@ class ThemePalette:
     play_border: str = "#F2F4F8"
     play_pressed: str = "#AEB7C4"
     row_hover: str = "#24272F"
+    # Sistema semántico de 3 colores (Color 3 = tertiary) + soporte claro/oscuro
+    tertiary: str = "#8B5CF6"
+    tertiary_hover: str = "#A78BFA"
+    tertiary_text: str = "#FFFFFF"
+    is_light: bool = False
+    active_text: str = ""
+    subtle_fill: str = "rgba(255, 255, 255, 10)"
+    subtle_fill_hover: str = "rgba(255, 255, 255, 18)"
+    subtle_border: str = "rgba(255, 255, 255, 18)"
+    divider: str = "rgba(255, 255, 255, 14)"
+    track_bg: str = "rgba(255, 255, 255, 26)"
+    scroll_handle: str = "rgba(255, 255, 255, 26)"
+    scroll_handle_hover: str = "rgba(255, 255, 255, 58)"
+    success: str = "#22C55E"
+    success_bg: str = "#16221B"
+    success_border: str = "#2F6F52"
+    danger: str = "#F87171"
+    danger_bg: str = "#2A1B20"
+    danger_border: str = "#7F1D1D"
 
 
 @dataclass(frozen=True)
@@ -50,7 +122,162 @@ class NotifyColorSpec:
     badge_text: str
 
 
+def build_custom_palette(
+    base_hex: str,
+    secondary_hex: str,
+    tertiary_hex: str,
+    *,
+    key: str = "custom",
+    name: str = "Personalizado",
+) -> ThemePalette:
+    """Construye una paleta completa clara u oscura a partir de 3 colores (Base, Secundario, Terciario)."""
+    base = normalize_hex_color(base_hex, "#111318")
+    sec = normalize_hex_color(secondary_hex, "#6366F1")
+    ter = normalize_hex_color(tertiary_hex, "#F59E0B")
+    is_light = _relative_luminance(base) > 0.42
+
+    if is_light:
+        if _relative_luminance(base) > 0.88:
+            surface1 = _mix_hex(base, "#0F172A", 0.045)
+            surface2 = _mix_hex(base, "#0F172A", 0.095)
+        else:
+            surface1 = _mix_hex(base, "#FFFFFF", 0.55)
+            surface2 = _mix_hex(base, "#0F172A", 0.065)
+        if len({base, surface1, surface2}) < 3:
+            surface1 = _mix_hex(base, "#0F172A", 0.05)
+            surface2 = _mix_hex(base, "#0F172A", 0.11)
+        surface_hover = _mix_hex(surface2, "#0F172A", 0.065)
+        row_hover = _mix_hex(base, "#0F172A", 0.075)
+        border = _mix_hex(base, "#0F172A", 0.14)
+        border_bright = _mix_hex(base, "#0F172A", 0.28)
+        text = "#111827"
+        text2 = "#4B5563"
+        active_bg = _mix_hex(base, sec, 0.19)
+        if active_bg in (base, surface1, surface2):
+            active_bg = _mix_hex(base, sec, 0.26)
+        active_hover = _mix_hex(base, sec, 0.28)
+        active_text = _contrast_text(active_bg)
+        accent_hover = _mix_hex(sec, "#000000", 0.14)
+        accent_text = _contrast_text(sec)
+        accent_grad_top = sec
+        accent_grad_bot = _mix_hex(sec, "#000000", 0.12)
+        accent_hover_top = _mix_hex(sec, "#FFFFFF", 0.10)
+        accent_hover_bot = sec
+        accent_pressed = _mix_hex(sec, "#000000", 0.22)
+        play_grad_top = _mix_hex(sec, "#FFFFFF", 0.12)
+        play_grad_bot = sec
+        play_hover_top = _mix_hex(sec, "#FFFFFF", 0.24)
+        play_hover_bot = _mix_hex(sec, "#FFFFFF", 0.08)
+        play_border = _mix_hex(sec, "#000000", 0.16)
+        play_pressed = _mix_hex(sec, "#000000", 0.22)
+        subtle_fill = "rgba(15, 23, 42, 10)"
+        subtle_fill_hover = "rgba(15, 23, 42, 20)"
+        subtle_border = "rgba(15, 23, 42, 22)"
+        divider = "rgba(15, 23, 42, 18)"
+        track_bg = "rgba(15, 23, 42, 26)"
+        scroll_handle = "rgba(15, 23, 42, 34)"
+        scroll_handle_hover = "rgba(15, 23, 42, 72)"
+        success = "#15803D"
+        success_bg = "#DCFCE7"
+        success_border = "#86EFAC"
+        danger = "#DC2626"
+        danger_bg = "#FEE2E2"
+        danger_border = "#FCA5A5"
+    else:
+        surface1 = _mix_hex(base, "#FFFFFF", 0.045)
+        surface2 = _mix_hex(base, "#FFFFFF", 0.095)
+        surface_hover = _mix_hex(base, "#FFFFFF", 0.14)
+        row_hover = _mix_hex(base, "#FFFFFF", 0.12)
+        border = _mix_hex(base, "#FFFFFF", 0.16)
+        border_bright = _mix_hex(base, "#FFFFFF", 0.28)
+        text = "#F3F5F8"
+        text2 = _mix_hex(base, "#E2E8F0", 0.62)
+        active_bg = _mix_hex(base, sec, 0.28)
+        if active_bg in (base, surface1, surface2):
+            active_bg = _mix_hex(base, sec, 0.36)
+        active_hover = _mix_hex(base, sec, 0.38)
+        active_text = _contrast_text(active_bg)
+        accent_hover = _mix_hex(sec, "#FFFFFF", 0.22)
+        accent_text = _contrast_text(sec)
+        accent_grad_top = _mix_hex(base, sec, 0.36)
+        accent_grad_bot = _mix_hex(base, sec, 0.24)
+        accent_hover_top = _mix_hex(base, sec, 0.46)
+        accent_hover_bot = _mix_hex(base, sec, 0.32)
+        accent_pressed = _mix_hex(base, sec, 0.18)
+        play_grad_top = _mix_hex(sec, "#FFFFFF", 0.35)
+        play_grad_bot = sec
+        play_hover_top = _mix_hex(sec, "#FFFFFF", 0.50)
+        play_hover_bot = _mix_hex(sec, "#FFFFFF", 0.20)
+        play_border = _mix_hex(sec, "#FFFFFF", 0.65)
+        play_pressed = _mix_hex(sec, "#000000", 0.18)
+        subtle_fill = "rgba(255, 255, 255, 10)"
+        subtle_fill_hover = "rgba(255, 255, 255, 20)"
+        subtle_border = "rgba(255, 255, 255, 18)"
+        divider = "rgba(255, 255, 255, 14)"
+        track_bg = "rgba(255, 255, 255, 26)"
+        scroll_handle = "rgba(255, 255, 255, 28)"
+        scroll_handle_hover = "rgba(255, 255, 255, 62)"
+        success = "#34D399"
+        success_bg = "#13261E"
+        success_border = "#2F6F52"
+        danger = "#F87171"
+        danger_bg = "#2B181C"
+        danger_border = "#7F1D1D"
+
+    tertiary_hover = _mix_hex(ter, "#000000" if is_light else "#FFFFFF", 0.18)
+    tertiary_text = _contrast_text(ter)
+
+    return ThemePalette(
+        key=key,
+        name=name,
+        base=base,
+        surface1=surface1,
+        surface2=surface2,
+        border=border,
+        border_bright=border_bright,
+        text=text,
+        text2=text2,
+        accent=sec,
+        accent_hover=accent_hover,
+        accent_text=accent_text,
+        surface_hover=surface_hover,
+        active_bg=active_bg,
+        active_hover=active_hover,
+        accent_grad_top=accent_grad_top,
+        accent_grad_bot=accent_grad_bot,
+        accent_hover_top=accent_hover_top,
+        accent_hover_bot=accent_hover_bot,
+        accent_pressed=accent_pressed,
+        play_grad_top=play_grad_top,
+        play_grad_bot=play_grad_bot,
+        play_hover_top=play_hover_top,
+        play_hover_bot=play_hover_bot,
+        play_border=play_border,
+        play_pressed=play_pressed,
+        row_hover=row_hover,
+        tertiary=ter,
+        tertiary_hover=tertiary_hover,
+        tertiary_text=tertiary_text,
+        is_light=is_light,
+        active_text=active_text,
+        subtle_fill=subtle_fill,
+        subtle_fill_hover=subtle_fill_hover,
+        subtle_border=subtle_border,
+        divider=divider,
+        track_bg=track_bg,
+        scroll_handle=scroll_handle,
+        scroll_handle_hover=scroll_handle_hover,
+        success=success,
+        success_bg=success_bg,
+        success_border=success_border,
+        danger=danger,
+        danger_bg=danger_bg,
+        danger_border=danger_border,
+    )
+
+
 THEMES: dict[str, ThemePalette] = {
+    # Clásica predeterminada (mantiene tokens exactos Grafito + Plateado Mate + Acento Violeta)
     "matte_silver": ThemePalette(
         key="matte_silver",
         name="Grafito Plata",
@@ -79,326 +306,66 @@ THEMES: dict[str, ThemePalette] = {
         play_border="#F2F4F8",
         play_pressed="#AEB7C4",
         row_hover="#24272F",
+        tertiary="#8B5CF6",
+        tertiary_hover="#A78BFA",
+        tertiary_text="#FFFFFF",
+        is_light=False,
+        active_text="#F1F3F6",
     ),
-    "rose_sakura": ThemePalette(
-        key="rose_sakura",
-        name="Rosa Sakura",
-        base="#110A0E",
-        surface1="#1B1016",
-        surface2="#271720",
-        border="#3D2131",
-        border_bright="#64354F",
-        text="#FDF2F7",
-        text2="#C49BB0",
-        accent="#F472B6",
-        accent_hover="#F9A8D4",
-        accent_text="#1A0B13",
-        surface_hover="#331E2A",
-        active_bg="#4D223A",
-        active_hover="#632B4A",
-        accent_grad_top="#5E2947",
-        accent_grad_bot="#401B30",
-        accent_hover_top="#753459",
-        accent_hover_bot="#52233D",
-        accent_pressed="#331526",
-        play_grad_top="#FBCFE8",
-        play_grad_bot="#F472B6",
-        play_hover_top="#FCE7F3",
-        play_hover_bot="#F9A8D4",
-        play_border="#FDF2F7",
-        play_pressed="#DB2777",
-        row_hover="#361E2C",
+    # Oscuras combinadas (3 tonos distintos que armonizan entre sí)
+    "obsidian_amber": build_custom_palette(
+        "#0D0F14", "#6366F1", "#F59E0B", key="obsidian_amber", name="Obsidiana Ámbar"
     ),
-    "amethyst_velvet": ThemePalette(
-        key="amethyst_velvet",
-        name="Amatista",
-        base="#0D0A14",
-        surface1="#151021",
-        surface2="#201831",
-        border="#33254F",
-        border_bright="#523B7D",
-        text="#F5F2FF",
-        text2="#A99BC7",
-        accent="#A78BFA",
-        accent_hover="#C4B5FD",
-        accent_text="#120B1F",
-        surface_hover="#2B2042",
-        active_bg="#3E2A66",
-        active_hover="#4E3580",
-        accent_grad_top="#4A327A",
-        accent_grad_bot="#322154",
-        accent_hover_top="#5B3E94",
-        accent_hover_bot="#3F2A69",
-        accent_pressed="#281A45",
-        play_grad_top="#DDD6FE",
-        play_grad_bot="#A78BFA",
-        play_hover_top="#EDE9FE",
-        play_hover_bot="#C4B5FD",
-        play_border="#F5F3FF",
-        play_pressed="#8B5CF6",
-        row_hover="#291E40",
+    "nordic_aurora": build_custom_palette(
+        "#0E1525", "#38BDF8", "#FB7185", key="nordic_aurora", name="Aurora Nórdica"
     ),
-    "sapphire_ocean": ThemePalette(
-        key="sapphire_ocean",
-        name="Zafiro Azul",
-        base="#080D15",
-        surface1="#0E1726",
-        surface2="#162338",
-        border="#213452",
-        border_bright="#355482",
-        text="#EFF6FF",
-        text2="#8FA8C9",
-        accent="#60A5FA",
-        accent_hover="#93C5FD",
-        accent_text="#081120",
-        surface_hover="#1E2F4A",
-        active_bg="#233F6B",
-        active_hover="#2D5087",
-        accent_grad_top="#294A7D",
-        accent_grad_bot="#1B3257",
-        accent_hover_top="#355E9E",
-        accent_hover_bot="#23406E",
-        accent_pressed="#162845",
-        play_grad_top="#BFDBFE",
-        play_grad_bot="#60A5FA",
-        play_hover_top="#DBEAFE",
-        play_hover_bot="#93C5FD",
-        play_border="#EFF6FF",
-        play_pressed="#3B82F6",
-        row_hover="#1C2C45",
+    "espresso_mint": build_custom_palette(
+        "#14110F", "#F59E0B", "#34D399", key="espresso_mint", name="Expreso Menta"
     ),
-    "emerald_forest": ThemePalette(
-        key="emerald_forest",
-        name="Esmeralda",
-        base="#07100D",
-        surface1="#0D1B16",
-        surface2="#142921",
-        border="#1E3D31",
-        border_bright="#2F6350",
-        text="#ECFDF5",
-        text2="#89B5A3",
-        accent="#34D399",
-        accent_hover="#6EE7B7",
-        accent_text="#061A13",
-        surface_hover="#1B372C",
-        active_bg="#1B4D3B",
-        active_hover="#23634C",
-        accent_grad_top="#205C46",
-        accent_grad_bot="#153E2F",
-        accent_hover_top="#2A7559",
-        accent_hover_bot="#1B4F3C",
-        accent_pressed="#103024",
-        play_grad_top="#A7F3D0",
-        play_grad_bot="#34D399",
-        play_hover_top="#D1FAE5",
-        play_hover_bot="#6EE7B7",
-        play_border="#ECFDF5",
-        play_pressed="#10B981",
-        row_hover="#183329",
+    "midnight_coral": build_custom_palette(
+        "#0B1020", "#FB7185", "#2DD4BF", key="midnight_coral", name="Medianoche Coral"
     ),
-    "crimson_ruby": ThemePalette(
-        key="crimson_ruby",
-        name="Rubí Carmesí",
-        base="#12090B",
-        surface1="#1D0F12",
-        surface2="#2B161B",
-        border="#422027",
-        border_bright="#6B313C",
-        text="#FFF1F2",
-        text2="#C7969E",
-        accent="#FB7185",
-        accent_hover="#FDA4AF",
-        accent_text="#1C080B",
-        surface_hover="#381D23",
-        active_bg="#57212B",
-        active_hover="#6E2936",
-        accent_grad_top="#692734",
-        accent_grad_bot="#471922",
-        accent_hover_top="#823141",
-        accent_hover_bot="#59202B",
-        accent_pressed="#38131A",
-        play_grad_top="#FECDD3",
-        play_grad_bot="#FB7185",
-        play_hover_top="#FFE4E6",
-        play_hover_bot="#FDA4AF",
-        play_border="#FFF1F2",
-        play_pressed="#F43F5E",
-        row_hover="#361B21",
+    "carbon_emerald": build_custom_palette(
+        "#0E1212", "#34D399", "#A78BFA", key="carbon_emerald", name="Carbón Esmeralda"
     ),
-    "amber_gold": ThemePalette(
-        key="amber_gold",
-        name="Ámbar Dorado",
-        base="#110D07",
-        surface1="#1B150B",
-        surface2="#281F11",
-        border="#403018",
-        border_bright="#664D26",
-        text="#FFFBEB",
-        text2="#C4B08A",
-        accent="#FBBF24",
-        accent_hover="#FDE68A",
-        accent_text="#1B1305",
-        surface_hover="#352916",
-        active_bg="#523B17",
-        active_hover="#694C1E",
-        accent_grad_top="#63471C",
-        accent_grad_bot="#422F11",
-        accent_hover_top="#7A5823",
-        accent_hover_bot="#543C16",
-        accent_pressed="#33240C",
-        play_grad_top="#FDE68A",
-        play_grad_bot="#F59E0B",
-        play_hover_top="#FEF3C7",
-        play_hover_bot="#FBBF24",
-        play_border="#FFFBEB",
-        play_pressed="#D97706",
-        row_hover="#332613",
+    "velvet_sunset": build_custom_palette(
+        "#130F1A", "#A78BFA", "#FB923C", key="velvet_sunset", name="Terciopelo Solar"
     ),
-    "arctic_cyan": ThemePalette(
-        key="arctic_cyan",
-        name="Cian Ártico",
-        base="#070F12",
-        surface1="#0C1A20",
-        surface2="#132730",
-        border="#1D3C4A",
-        border_bright="#2E5F73",
-        text="#ECFEFF",
-        text2="#8AB5C4",
-        accent="#22D3EE",
-        accent_hover="#67E8F9",
-        accent_text="#06181E",
-        surface_hover="#1A3541",
-        active_bg="#1A4A5C",
-        active_hover="#225E75",
-        accent_grad_top="#20596E",
-        accent_grad_bot="#143B4A",
-        accent_hover_top="#28708A",
-        accent_hover_bot="#1B4D61",
-        accent_pressed="#102E3A",
-        play_grad_top="#A5F3FC",
-        play_grad_bot="#22D3EE",
-        play_hover_top="#CFFAFE",
-        play_hover_bot="#67E8F9",
-        play_border="#ECFEFF",
-        play_pressed="#06B6D4",
-        row_hover="#18323D",
+    "rose_sakura": build_custom_palette(
+        "#120E14", "#F472B6", "#FBBF24", key="rose_sakura", name="Sakura & Oro"
     ),
-    "sunset_coral": ThemePalette(
-        key="sunset_coral",
-        name="Atardecer Coral",
-        base="#120B08",
-        surface1="#1D120D",
-        surface2="#2C1B13",
-        border="#452619",
-        border_bright="#6E3E29",
-        text="#FFF7ED",
-        text2="#C9A18D",
-        accent="#FB923C",
-        accent_hover="#FDBA74",
-        accent_text="#1C0E06",
-        surface_hover="#3A241A",
-        active_bg="#59301D",
-        active_hover="#703C24",
-        accent_grad_top="#693822",
-        accent_grad_bot="#472415",
-        accent_hover_top="#82462B",
-        accent_hover_bot="#592E1B",
-        accent_pressed="#381C10",
-        play_grad_top="#FED7AA",
-        play_grad_bot="#FB923C",
-        play_hover_top="#FFEDD5",
-        play_hover_bot="#FDBA74",
-        play_border="#FFF7ED",
-        play_pressed="#EA580C",
-        row_hover="#382218",
+    # Claras combinadas (3 tonos distintos pensados para lectura limpia)
+    "paper_cobalt": build_custom_palette(
+        "#F5F2EB", "#2563EB", "#EA580C", key="paper_cobalt", name="Papel Cobalto"
     ),
-    "indigo_nebula": ThemePalette(
-        key="indigo_nebula",
-        name="Índigo Nébula",
-        base="#090B15",
-        surface1="#101324",
-        surface2="#191E38",
-        border="#252D52",
-        border_bright="#3E4B85",
-        text="#EEF2FF",
-        text2="#959EC9",
-        accent="#818CF8",
-        accent_hover="#A5B4FC",
-        accent_text="#0B0E21",
-        surface_hover="#22294A",
-        active_bg="#2C366B",
-        active_hover="#384587",
-        accent_grad_top="#34407D",
-        accent_grad_bot="#222A54",
-        accent_hover_top="#43529E",
-        accent_hover_bot="#2C376E",
-        accent_pressed="#1A2142",
-        play_grad_top="#C7D2FE",
-        play_grad_bot="#818CF8",
-        play_hover_top="#E0E7FF",
-        play_hover_bot="#A5B4FC",
-        play_border="#EEF2FF",
-        play_pressed="#6366F1",
-        row_hover="#202747",
+    "snow_emerald": build_custom_palette(
+        "#F8FAFC", "#0F766E", "#D97706", key="snow_emerald", name="Nieve Esmeralda"
     ),
-    "matcha_sage": ThemePalette(
-        key="matcha_sage",
-        name="Matcha Salvia",
-        base="#0B0F09",
-        surface1="#131A10",
-        surface2="#1D2718",
-        border="#2C3B24",
-        border_bright="#465E39",
-        text="#F7FEE7",
-        text2="#A3B895",
-        accent="#A3E635",
-        accent_hover="#BEF264",
-        accent_text="#111A07",
-        surface_hover="#273420",
-        active_bg="#344D26",
-        active_hover="#426330",
-        accent_grad_top="#3D5C2D",
-        accent_grad_bot="#293E1D",
-        accent_hover_top="#4D7339",
-        accent_hover_bot="#344F25",
-        accent_pressed="#1F3016",
-        play_grad_top="#D9F99D",
-        play_grad_bot="#A3E635",
-        play_hover_top="#ECFCCB",
-        play_hover_bot="#BEF264",
-        play_border="#F7FEE7",
-        play_pressed="#84CC16",
-        row_hover="#25331E",
+    "sand_forest": build_custom_palette(
+        "#F3EDE2", "#15803D", "#E11D48", key="sand_forest", name="Arena Bosque"
     ),
-    "magenta_orchid": ThemePalette(
-        key="magenta_orchid",
-        name="Orquídea Fucsia",
-        base="#110913",
-        surface1="#1B0F1F",
-        surface2="#28162E",
-        border="#3E2047",
-        border_bright="#643573",
-        text="#FDF4FF",
-        text2="#BF9BC9",
-        accent="#E879F9",
-        accent_hover="#F0ABFC",
-        accent_text="#1B0721",
-        surface_hover="#351E3D",
-        active_bg="#4F225E",
-        active_hover="#652C78",
-        accent_grad_top="#5E2970",
-        accent_grad_bot="#3F1B4C",
-        accent_hover_top="#75348C",
-        accent_hover_bot="#512361",
-        accent_pressed="#30143A",
-        play_grad_top="#F5D0FE",
-        play_grad_bot="#E879F9",
-        play_hover_top="#FAE8FF",
-        play_hover_bot="#F0ABFC",
-        play_border="#FDF4FF",
-        play_pressed="#D946EF",
-        row_hover="#331C3B",
+    "cloud_indigo": build_custom_palette(
+        "#F2F4F8", "#4F46E5", "#DB2777", key="cloud_indigo", name="Nube Índigo"
     ),
+    "mist_ocean": build_custom_palette(
+        "#EEF4F8", "#0284C7", "#059669", key="mist_ocean", name="Bruma Océano"
+    ),
+    "latte_plum": build_custom_palette(
+        "#F9F4EE", "#7C3AED", "#0D9488", key="latte_plum", name="Latte Ciruela"
+    ),
+}
+
+LEGACY_THEME_MAP: dict[str, str] = {
+    "amethyst_velvet": "velvet_sunset",
+    "sapphire_ocean": "nordic_aurora",
+    "emerald_forest": "carbon_emerald",
+    "crimson_ruby": "midnight_coral",
+    "amber_gold": "espresso_mint",
+    "arctic_cyan": "nordic_aurora",
+    "sunset_coral": "velvet_sunset",
+    "indigo_nebula": "obsidian_amber",
+    "matcha_sage": "carbon_emerald",
+    "magenta_orchid": "rose_sakura",
 }
 
 NOTIFICATION_COLORS: dict[str, NotifyColorSpec] = {
@@ -475,32 +442,71 @@ NOTIFICATION_COLORS: dict[str, NotifyColorSpec] = {
 }
 
 
-def get_notification_color(color_key: str = "purple") -> NotifyColorSpec:
-    return NOTIFICATION_COLORS.get(
-        str(color_key or "").strip().lower(), NOTIFICATION_COLORS["purple"]
+def get_notification_color(
+    color_key: str = "purple", palette: ThemePalette | None = None
+) -> NotifyColorSpec:
+    key = str(color_key or "").strip().lower()
+    if key == "theme" and palette is not None:
+        return NotifyColorSpec(
+            key="theme",
+            name="Color 3 (Paleta)",
+            badge_bg=palette.tertiary,
+            border=palette.tertiary,
+            hover_border=palette.tertiary_hover,
+            tint_rgba=_hex_to_rgba(palette.tertiary, 38),
+            hover_tint_rgba=_hex_to_rgba(palette.tertiary, 60),
+            badge_text=palette.tertiary_text,
+        )
+    return NOTIFICATION_COLORS.get(key, NOTIFICATION_COLORS["purple"])
+
+
+def get_theme(
+    theme_key: str = "matte_silver",
+    *,
+    custom_base: str = "",
+    custom_secondary: str = "",
+    custom_tertiary: str = "",
+) -> ThemePalette:
+    key = str(theme_key or "").strip().lower()
+    if key == "custom":
+        return build_custom_palette(
+            custom_base or "#111318",
+            custom_secondary or "#6366F1",
+            custom_tertiary or "#F59E0B",
+            key="custom",
+            name="Personalizado",
+        )
+    key = LEGACY_THEME_MAP.get(key, key)
+    return THEMES.get(key, THEMES["matte_silver"])
+
+
+def build_stylesheet(
+    theme_key: str = "matte_silver",
+    notify_color: str = "purple",
+    *,
+    custom_base: str = "",
+    custom_secondary: str = "",
+    custom_tertiary: str = "",
+) -> str:
+    p = get_theme(
+        theme_key,
+        custom_base=custom_base,
+        custom_secondary=custom_secondary,
+        custom_tertiary=custom_tertiary,
     )
-
-
-def get_theme(theme_key: str = "matte_silver") -> ThemePalette:
-    return THEMES.get(str(theme_key or "").strip().lower(), THEMES["matte_silver"])
-
-
-def _hex_to_rgba(hex_color: str, alpha: int) -> str:
-    c = hex_color.lstrip("#")
-    r = int(c[0:2], 16)
-    g = int(c[2:4], 16)
-    b = int(c[4:6], 16)
-    return f"rgba({r}, {g}, {b}, {max(0, min(255, int(alpha)))})"
-
-
-def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purple") -> str:
-    p = get_theme(theme_key)
-    nc = get_notification_color(notify_color)
-    fs_bg_rgba = _hex_to_rgba(p.surface1, 212)
-    hud_bg_rgba = _hex_to_rgba(p.surface1, 218)
-    fs_border_rgba = _hex_to_rgba(p.accent, 62)
-    hud_border_rgba = _hex_to_rgba(p.accent, 72)
+    nc = get_notification_color(notify_color, palette=p)
+    active_txt = p.active_text or p.text
+    accent_btn_txt = p.accent_text if p.is_light else p.text
+    fs_bg_rgba = _hex_to_rgba(p.surface1, 224)
+    hud_bg_rgba = _hex_to_rgba(p.surface1, 228)
+    fs_border_rgba = _hex_to_rgba(p.accent, 68)
+    hud_border_rgba = _hex_to_rgba(p.accent, 76)
     menu_sel_border = _hex_to_rgba(p.accent, 120)
+    tag_bg_rgba = _hex_to_rgba(p.tertiary, 34 if not p.is_light else 26)
+    live_bg_rgba = _hex_to_rgba(p.danger, 30)
+    live_hover_rgba = _hex_to_rgba(p.danger, 54)
+    live_border_rgba = _hex_to_rgba(p.danger, 95)
+    unread_txt = p.text if p.is_light else "#FFFFFF"
     return f"""
     QWidget {{
         background-color: {p.base};
@@ -508,7 +514,7 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
         font-family: "Segoe UI", "Inter", sans-serif;
         font-size: 13px;
         selection-background-color: {p.active_bg};
-        selection-color: {p.text};
+        selection-color: {active_txt};
     }}
 
     QLabel {{
@@ -517,7 +523,7 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
 
     QTextBrowser {{
         selection-background-color: {p.active_hover};
-        selection-color: #FFFFFF;
+        selection-color: {active_txt};
     }}
 
     QSlider {{
@@ -530,7 +536,7 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
 
     QFrame#Sidebar {{
         background-color: {p.surface1};
-        border-right: 1px solid rgba(255, 255, 255, 14);
+        border-right: 1px solid {p.divider};
     }}
 
     QScrollArea#SidebarScroll,
@@ -557,7 +563,7 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
         padding: 8px 10px 2px 10px;
     }}
 
-    QLabel#ViewTitle {{
+    QLabel#ViewTitle, QLabel#PageTitle {{
         font-size: 21px;
         font-weight: 700;
         letter-spacing: -0.2px;
@@ -570,8 +576,8 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
     }}
 
     QLabel#DeckTag {{
-        background-color: rgba(255, 255, 255, 14);
-        color: {p.accent};
+        background-color: {tag_bg_rgba};
+        color: {p.tertiary};
         border: none;
         border-radius: 6px;
         padding: 2px 6px;
@@ -592,14 +598,14 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
     }}
 
     QPushButton#NavBtn:hover {{
-        background-color: rgba(255, 255, 255, 9);
+        background-color: {p.subtle_fill};
         color: {p.text};
         border: 1px solid transparent;
     }}
 
     QPushButton#NavBtn[unread="true"] {{
         background-color: {nc.tint_rgba};
-        color: #FFFFFF;
+        color: {unread_txt};
         border: 1px solid {nc.border};
         border-radius: 10px;
         font-weight: 700;
@@ -612,7 +618,7 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
 
     QPushButton#NavBtn[active="true"] {{
         background-color: {p.active_bg};
-        color: {p.text};
+        color: {active_txt};
         border: 1px solid {p.accent};
         border-radius: 10px;
         font-weight: 700;
@@ -635,14 +641,14 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
     }}
 
     QFrame#ResourceMonitorCard {{
-        background-color: rgba(255, 255, 255, 8);
-        border: 1px solid rgba(255, 255, 255, 20);
+        background-color: {p.subtle_fill};
+        border: 1px solid {p.divider};
         border-radius: 10px;
     }}
 
     QFrame#TopBar {{
         background-color: {p.base};
-        border-bottom: 1px solid rgba(255, 255, 255, 12);
+        border-bottom: 1px solid {p.divider};
     }}
 
     QLineEdit, QPlainTextEdit {{
@@ -660,7 +666,7 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
 
     QLineEdit#SearchInput {{
         background-color: {p.surface1};
-        border: 1px solid rgba(255, 255, 255, 18);
+        border: 1px solid {p.subtle_border};
         border-radius: 15px;
         padding: 7px 16px;
         min-height: 22px;
@@ -673,15 +679,15 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
     }}
 
     QPushButton#SearchSubmitBtn {{
-        background-color: rgba(255, 255, 255, 14);
+        background-color: {p.subtle_fill};
         color: {p.text};
-        border: 1px solid rgba(255, 255, 255, 20);
+        border: 1px solid {p.subtle_border};
         border-radius: 16px;
         padding: 0px;
     }}
 
     QPushButton#SearchSubmitBtn:hover {{
-        background-color: rgba(255, 255, 255, 26);
+        background-color: {p.subtle_fill_hover};
         border-color: {p.border_bright};
     }}
 
@@ -709,7 +715,7 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
 
     QPushButton:checked {{
         background-color: {p.active_bg};
-        color: {p.text};
+        color: {active_txt};
         border: 1px solid {p.accent};
         font-weight: 700;
     }}
@@ -726,7 +732,7 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
 
     QPushButton#AccentBtn {{
         background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {p.accent_grad_top}, stop:1 {p.accent_grad_bot});
-        color: {p.text};
+        color: {accent_btn_txt};
         border: 1px solid {p.accent};
         border-radius: 10px;
         padding: 7px 16px;
@@ -754,7 +760,7 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
 
     QPushButton#PlayAccentBtn:hover {{
         background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {p.play_hover_top}, stop:1 {p.play_hover_bot});
-        border-color: #FFFFFF;
+        border-color: {p.accent_hover};
     }}
 
     QPushButton#PlayAccentBtn:pressed {{
@@ -764,16 +770,16 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
 
     QPushButton#DangerBtn {{
         background-color: transparent;
-        color: #F87171;
-        border: 1px solid #7F1D1D;
+        color: {p.danger};
+        border: 1px solid {p.danger_border};
         border-radius: 10px;
         padding: 7px 14px;
         font-weight: 600;
     }}
 
     QPushButton#DangerBtn:hover {{
-        background-color: #7F1D1D;
-        color: #FFFFFF;
+        background-color: {p.danger_bg};
+        border-color: {p.danger};
     }}
 
     QPushButton#IconBtn {{
@@ -784,14 +790,14 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
     }}
 
     QPushButton#IconBtn:hover {{
-        background-color: {p.surface2};
-        border: 1px solid {p.border_bright};
+        background-color: {p.subtle_fill_hover};
+        border: 1px solid {p.border};
     }}
 
     QPushButton#IconBtn[active="true"] {{
         background-color: {p.active_bg};
         border: 1px solid {p.accent};
-        color: {p.text};
+        color: {active_txt};
     }}
 
     QPushButton#IconBtn[active="true"]:hover {{
@@ -818,7 +824,7 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
 
     QPushButton#PillBtn[active="true"] {{
         background-color: {p.active_bg};
-        color: {p.text};
+        color: {active_txt};
         border: 1px solid {p.accent};
         font-weight: 700;
     }}
@@ -840,7 +846,7 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
     }}
 
     QFrame#MediaCard:hover {{
-        background-color: rgba(255, 255, 255, 10);
+        background-color: {p.subtle_fill};
         border-color: {p.border};
     }}
 
@@ -858,11 +864,11 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
     }}
 
     QPushButton#TileMoreBtn:hover {{
-        background-color: rgba(255, 255, 255, 24);
+        background-color: {p.subtle_fill_hover};
     }}
 
     QPushButton#ShelfNavBtn {{
-        background-color: rgba(255, 255, 255, 10);
+        background-color: {p.subtle_fill};
         border: 1px solid {p.border};
         border-radius: 14px;
         padding: 0px;
@@ -884,17 +890,17 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
 
     QFrame#PlayerBar, QFrame#VideoControlsBar {{
         background-color: {p.surface1};
-        border-top: 1px solid rgba(255, 255, 255, 16);
+        border-top: 1px solid {p.divider};
     }}
 
     QFrame#ContinueBanner {{
-        background-color: rgba(255, 255, 255, 9);
-        border: 1px solid rgba(255, 255, 255, 18);
+        background-color: {p.subtle_fill};
+        border: 1px solid {p.subtle_border};
         border-radius: 12px;
     }}
 
     QFrame#ContinueBanner:hover {{
-        background-color: rgba(255, 255, 255, 14);
+        background-color: {p.subtle_fill_hover};
         border-color: {p.border_bright};
     }}
 
@@ -929,7 +935,7 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
     }}
 
     QProgressBar#HudProgress {{
-        background-color: rgba(255, 255, 255, 26);
+        background-color: {p.track_bg};
         border: none;
         border-radius: 3px;
     }}
@@ -940,7 +946,7 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
     }}
 
     QProgressBar#HistoryProgress {{
-        background-color: rgba(255, 255, 255, 24);
+        background-color: {p.track_bg};
         border: none;
         border-radius: 1px;
     }}
@@ -958,7 +964,7 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
 
     QLabel#ShortcutKey {{
         background-color: {p.surface1};
-        color: {p.accent};
+        color: {p.tertiary};
         border: 1px solid {p.border_bright};
         border-radius: 6px;
         padding: 3px 9px;
@@ -976,7 +982,7 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
     QComboBox {{
         background-color: {p.surface2};
         color: {p.text};
-        border: 1px solid rgba(255, 255, 255, 18);
+        border: 1px solid {p.subtle_border};
         border-radius: 10px;
         padding: 3px 10px;
         min-height: 22px;
@@ -998,7 +1004,7 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
         border-radius: 10px;
         padding: 4px;
         selection-background-color: {p.active_bg};
-        selection-color: {p.text};
+        selection-color: {active_txt};
         outline: none;
     }}
 
@@ -1027,7 +1033,7 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
 
     QSlider::groove:horizontal {{
         height: 3px;
-        background: rgba(255, 255, 255, 26);
+        background: {p.track_bg};
         border-radius: 1px;
     }}
 
@@ -1046,7 +1052,7 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
     }}
 
     QSlider::handle:horizontal:hover {{
-        background: #FFFFFF;
+        background: {p.text};
         border: 1px solid {p.accent};
         width: 13px;
         height: 13px;
@@ -1073,13 +1079,13 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
     }}
 
     QScrollBar::handle:vertical {{
-        background: rgba(255, 255, 255, 26);
+        background: {p.scroll_handle};
         border-radius: 3px;
         min-height: 28px;
     }}
 
     QScrollBar::handle:vertical:hover {{
-        background: rgba(255, 255, 255, 58);
+        background: {p.scroll_handle_hover};
     }}
 
     QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
@@ -1089,8 +1095,8 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
     }}
 
     QTabWidget::pane {{
-        border: 1px solid {p.border};
-        border-radius: 12px;
+        border: 1px solid {p.divider};
+        border-radius: 10px;
         background-color: {p.base};
         padding: 8px;
     }}
@@ -1112,14 +1118,14 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
 
     QTabBar::tab:selected {{
         background-color: {p.active_bg};
-        color: {p.text};
+        color: {active_txt};
         border: 1px solid {p.accent};
         font-weight: 700;
     }}
 
     QListWidget::item:selected {{
         background-color: {p.active_bg};
-        color: {p.text};
+        color: {active_txt};
         border: 1px solid {p.accent};
         border-radius: 7px;
         font-weight: 700;
@@ -1140,7 +1146,7 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
 
     QMenu::item:selected {{
         background-color: {p.active_bg};
-        color: {p.text};
+        color: {active_txt};
         border: 1px solid {menu_sel_border};
         font-weight: 600;
     }}
@@ -1156,16 +1162,16 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
     QLabel#ToastLabel {{
         background-color: {p.surface2};
         color: {p.text};
-        border: 1px solid {p.accent};
+        border: 1px solid {p.tertiary};
         border-radius: 10px;
         padding: 8px 14px;
         font-weight: 500;
     }}
 
     QLabel#LiveBadge, QPushButton#LiveBadge {{
-        background-color: rgba(239, 68, 68, 32);
-        color: #F87171;
-        border: 1px solid rgba(239, 68, 68, 95);
+        background-color: {live_bg_rgba};
+        color: {p.danger};
+        border: 1px solid {live_border_rgba};
         border-radius: 10px;
         padding: 3px 10px;
         font-size: 10.5px;
@@ -1173,53 +1179,52 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
     }}
 
     QPushButton#LiveBadge:hover {{
-        background-color: rgba(239, 68, 68, 56);
-        color: #FCA5A5;
-        border-color: #F87171;
+        background-color: {live_hover_rgba};
+        border-color: {p.danger};
     }}
 
     QFrame#DiscordVoiceHeader {{
         background-color: {p.surface2};
-        border: 1px solid {p.border};
+        border: 1px solid {p.divider};
         border-radius: 10px;
     }}
 
     QFrame#DiscordSidebarCard {{
         background-color: {p.surface1};
-        border: 1px solid {p.border};
-        border-radius: 12px;
+        border: 1px solid {p.divider};
+        border-radius: 10px;
     }}
 
     QFrame#DiscordHeaderBar {{
-        background-color: {p.surface1};
-        border: 1px solid {p.border};
-        border-radius: 10px;
+        background-color: transparent;
+        border: none;
+        border-bottom: 1px solid {p.divider};
+        border-radius: 0px;
     }}
 
     QFrame#DiscordVoiceArea {{
         background-color: {p.base};
-        border: 1px solid {p.border};
-        border-radius: 12px;
+        border: 1px solid {p.divider};
+        border-radius: 10px;
     }}
 
     QFrame#DiscordParticipantCard {{
         background-color: {p.surface1};
         border: 1px solid {p.border};
-        border-radius: 12px;
+        border-radius: 10px;
     }}
 
     QFrame#DiscordChatCard {{
         background-color: {p.surface1};
-        border: 1px solid {p.border};
-        border-radius: 12px;
+        border: 1px solid {p.divider};
+        border-radius: 10px;
     }}
 
     QFrame#DiscordChatHeader {{
-        background-color: {p.surface2};
+        background-color: transparent;
         border: none;
-        border-bottom: 1px solid {p.border};
-        border-top-left-radius: 11px;
-        border-top-right-radius: 11px;
+        border-bottom: 1px solid {p.divider};
+        border-radius: 0px;
     }}
 
     QLineEdit#DiscordChatInput {{
@@ -1237,7 +1242,7 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
     QFrame#DiscordDeckCard {{
         background-color: {p.surface2};
         border: 1px solid {p.border_bright};
-        border-radius: 14px;
+        border-radius: 12px;
     }}
 
     QFrame#DiscordDeckCard QLabel,
@@ -1253,13 +1258,14 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
     }}
 
     QFrame#DiscordChannelRow {{
-        background-color: {p.surface2};
-        border: 1px solid {p.border};
-        border-radius: 9px;
+        background-color: transparent;
+        border: 1px solid transparent;
+        border-radius: 8px;
     }}
 
     QFrame#DiscordChannelRow:hover {{
-        border-color: {p.border_bright};
+        background-color: {p.subtle_fill};
+        border-color: {p.border};
     }}
 
     QFrame#DiscordChannelRow[clickable="true"]:hover {{
@@ -1268,13 +1274,13 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
     }}
 
     QFrame#DiscordChannelRow[active="true"] {{
-        background-color: #16221B;
-        border: 1px solid #2F6F52;
+        background-color: {p.success_bg};
+        border: 1px solid {p.success_border};
     }}
 
     QFrame#ScreenShareLiveStrip {{
-        background-color: #1A161A;
-        border: 1px solid #5B2E35;
+        background-color: {p.danger_bg};
+        border: 1px solid {p.danger_border};
         border-radius: 10px;
     }}
 
@@ -1286,8 +1292,8 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
 
     QFrame#ScreenShareViewerCard {{
         background-color: {p.surface1};
-        border: 1px solid {p.border_bright};
-        border-radius: 12px;
+        border: 1px solid {p.divider};
+        border-radius: 10px;
     }}
 
     QLabel#ScreenShareLiveBadge, QPushButton#ScreenShareLiveBadge {{
@@ -1306,9 +1312,9 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
     }}
 
     QPushButton#ScreenShareCardWatchBtn {{
-        background-color: #2A1B20;
-        color: #F1F3F6;
-        border: 1px solid #991B1B;
+        background-color: {p.danger_bg};
+        color: {p.text};
+        border: 1px solid {p.danger_border};
         border-radius: 8px;
         padding: 3px 9px;
         font-size: 11px;
@@ -1316,52 +1322,55 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
     }}
 
     QPushButton#ScreenShareCardWatchBtn:hover {{
-        background-color: #B91C1C;
+        background-color: #DC2626;
         color: #FFFFFF;
         border-color: #EF4444;
     }}
 
     QFrame#WatchPartyFriendCard {{
-        background-color: {p.surface1};
-        border: 1px solid {p.border};
-        border-radius: 12px;
+        background-color: transparent;
+        border: none;
+        border-bottom: 1px solid {p.divider};
+        border-radius: 0px;
     }}
 
     QFrame#WatchPartyFriendCard:hover {{
-        border-color: {p.border_bright};
+        background-color: transparent;
+        border-bottom: 1px solid {p.border_bright};
     }}
 
     QFrame#WatchPartySubCard {{
-        background-color: {p.surface2};
-        border: 1px solid {p.border};
-        border-radius: 10px;
+        background-color: transparent;
+        border: 1px solid transparent;
+        border-radius: 12px;
     }}
 
     QFrame#WatchPartySubCard:hover {{
-        border-color: {p.border_bright};
+        background-color: {p.subtle_fill};
+        border-color: {p.subtle_border};
     }}
 
     QFrame#WatchPartyActiveBar {{
         background-color: {p.surface2};
-        border: 1px solid {p.accent};
+        border: 1px solid {p.tertiary};
         border-radius: 10px;
     }}
 
     QFrame#WatchPartyEyeBadge {{
         background-color: {p.surface2};
-        border: 1px solid {p.accent};
+        border: 1px solid {p.tertiary};
         border-radius: 10px;
     }}
 
     QFrame#WatchPartySidebarMiniCard {{
         background-color: {p.surface2};
-        border: 1px solid {p.accent};
+        border: 1px solid {p.tertiary};
         border-radius: 10px;
     }}
 
     QLabel#WatchPartyCodePill {{
         background-color: {p.surface2};
-        color: {p.accent};
+        color: {p.tertiary};
         border: 1px solid {p.border_bright};
         border-radius: 8px;
         padding: 4px 10px;
@@ -1370,8 +1379,8 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
     }}
 
     QLabel#WatchPartyUnreadBadge {{
-        background-color: {p.accent};
-        color: {p.accent_text};
+        background-color: {p.tertiary};
+        color: {p.tertiary_text};
         border: none;
         border-radius: 9px;
         padding: 0px 5px;
@@ -1390,24 +1399,30 @@ def build_stylesheet(theme_key: str = "matte_silver", notify_color: str = "purpl
         border: 1px solid {p.border};
         border-radius: 10px;
     }}
+
+    QFrame#SettingsSectionLine {{
+        background-color: {p.divider};
+        border: none;
+        max-height: 1px;
+    }}
     """
 
 
 def _hex_to_colorref(hex_color: str) -> int:
-    c = hex_color.lstrip("#")
-    r = int(c[0:2], 16)
-    g = int(c[2:4], 16)
-    b = int(c[4:6], 16)
+    r, g, b = _hex_to_rgb(hex_color)
     return (b << 16) | (g << 8) | r
 
 
-def apply_windows_dark_titlebar(hwnd: int, bg_hex: str) -> None:
-    """Aplica modo oscuro y color de barra de título en Windows 10/11."""
+def apply_windows_dark_titlebar(
+    hwnd: int, bg_hex: str, is_light: bool | None = None
+) -> None:
+    """Aplica modo claro/oscuro y color de barra de título en Windows 10/11."""
     if sys.platform != "win32" or not hwnd:
         return
     try:
+        light = (_relative_luminance(bg_hex) > 0.42) if is_light is None else bool(is_light)
         dwmapi = ctypes.windll.dwmapi
-        dark_mode = ctypes.c_int(1)
+        dark_mode = ctypes.c_int(0 if light else 1)
         res = dwmapi.DwmSetWindowAttribute(
             ctypes.c_void_p(hwnd),
             20,
@@ -1427,6 +1442,15 @@ def apply_windows_dark_titlebar(hwnd: int, bg_hex: str) -> None:
             35,
             ctypes.byref(colorref),
             ctypes.sizeof(colorref),
+        )
+        text_colorref = ctypes.c_uint32(
+            _hex_to_colorref("#111827" if light else "#F1F3F6")
+        )
+        dwmapi.DwmSetWindowAttribute(
+            ctypes.c_void_p(hwnd),
+            36,
+            ctypes.byref(text_colorref),
+            ctypes.sizeof(text_colorref),
         )
     except Exception:
         pass

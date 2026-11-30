@@ -99,9 +99,12 @@ class _FriendHeaderRow(QWidget):
 
 
 class _WatchPartySubCard(QFrame):
-    """Sub-card de actividad individual (YouTube, Twitch, Kick o YT Music) dentro de un amigo."""
+    """Tile estilo YouTube (miniatura + título + metadata sin bordes anidados) para YT, Twitch, Kick y YT Music."""
 
     action_clicked = Signal(str)  # "video" | "music"
+
+    THUMB_W = 248
+    THUMB_H = 139
 
     def __init__(
         self,
@@ -121,6 +124,7 @@ class _WatchPartySubCard(QFrame):
         self._state: dict[str, Any] | None = None
         self._thumb_url = ""
         self._thumb_key = ""
+        self._has_media = False
         self._joined = False
         self._friend_online = False
 
@@ -128,68 +132,86 @@ class _WatchPartySubCard(QFrame):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(12, 10, 12, 10)
-        lay.setSpacing(8)
+        lay.setContentsMargins(6, 6, 6, 8)
+        lay.setSpacing(6)
 
-        top = QHBoxLayout()
-        top.setSpacing(6)
+        # 1. Miniatura 16:9 limpia estilo YouTube
+        self.thumb_lbl = QLabel()
+        self.thumb_lbl.setFixedSize(self.THUMB_W, self.THUMB_H)
+        self.thumb_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(self.thumb_lbl)
+
+        # 2. Franja compacta: ícono plataforma + nombre + EN VIVO + botón rápido
+        plat_row = QHBoxLayout()
+        plat_row.setContentsMargins(0, 0, 0, 0)
+        plat_row.setSpacing(6)
         self.ico_lbl = QLabel()
-        self.ico_lbl.setFixedSize(16, 16)
-        top.addWidget(self.ico_lbl)
+        self.ico_lbl.setFixedSize(14, 14)
+        plat_row.addWidget(self.ico_lbl)
 
         self.badge_lbl = QLabel(title_badge)
-        self.badge_lbl.setStyleSheet("font-size: 12px; font-weight: 700; background: transparent;")
-        top.addWidget(self.badge_lbl)
-        top.addStretch(1)
+        self.badge_lbl.setObjectName("MutedLabel")
+        self.badge_lbl.setStyleSheet("font-size: 11px; font-weight: 700; background: transparent;")
+        plat_row.addWidget(self.badge_lbl)
 
         self.live_lbl = QLabel("EN VIVO")
         self.live_lbl.setObjectName("ScreenShareLiveBadge")
         self.live_lbl.setVisible(False)
-        top.addWidget(self.live_lbl)
-        lay.addLayout(top)
-
-        mid = QHBoxLayout()
-        mid.setSpacing(10)
-        self.thumb_lbl = QLabel()
-        self.thumb_lbl.setFixedSize(76, 46)
-        self.thumb_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        mid.addWidget(self.thumb_lbl)
-
-        meta = QVBoxLayout()
-        meta.setContentsMargins(0, 0, 0, 0)
-        meta.setSpacing(2)
-        self.title_lbl = QLabel("Sin actividad")
-        self.title_lbl.setWordWrap(True)
-        self.title_lbl.setMaximumHeight(36)
-        self.title_lbl.setStyleSheet("font-size: 12px; font-weight: 600; background: transparent;")
-        meta.addWidget(self.title_lbl)
-
-        self.sub_lbl = QLabel("")
-        self.sub_lbl.setObjectName("MutedLabel")
-        self.sub_lbl.setStyleSheet("font-size: 11px; background: transparent;")
-        meta.addWidget(self.sub_lbl)
-        mid.addLayout(meta, 1)
-        lay.addLayout(mid)
-
-        bot = QHBoxLayout()
-        bot.setSpacing(8)
-        self.time_lbl = QLabel("")
-        self.time_lbl.setObjectName("MutedLabel")
-        self.time_lbl.setStyleSheet("font-size: 11px; background: transparent;")
-        bot.addWidget(self.time_lbl, 1)
+        plat_row.addWidget(self.live_lbl)
+        plat_row.addStretch(1)
 
         self.join_btn = QPushButton("Unirse")
         self.join_btn.setObjectName("PillBtn")
         self.join_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.join_btn.clicked.connect(lambda: self.action_clicked.emit(self.deck))
-        bot.addWidget(self.join_btn)
-        lay.addLayout(bot)
+        plat_row.addWidget(self.join_btn)
+        lay.addLayout(plat_row)
+
+        # 3. Título y metadata directo bajo la miniatura
+        self.title_lbl = QLabel("Sin actividad")
+        self.title_lbl.setWordWrap(True)
+        self.title_lbl.setMaximumHeight(38)
+        self.title_lbl.setStyleSheet("font-size: 13px; font-weight: 600; background: transparent;")
+        lay.addWidget(self.title_lbl)
+
+        meta_row = QHBoxLayout()
+        meta_row.setContentsMargins(0, 0, 0, 0)
+        meta_row.setSpacing(6)
+        self.sub_lbl = QLabel("")
+        self.sub_lbl.setObjectName("MutedLabel")
+        self.sub_lbl.setStyleSheet("font-size: 11px; background: transparent;")
+        meta_row.addWidget(self.sub_lbl, 1)
+
+        self.time_lbl = QLabel("")
+        self.time_lbl.setObjectName("MutedLabel")
+        self.time_lbl.setStyleSheet("font-size: 11px; background: transparent;")
+        meta_row.addWidget(self.time_lbl)
+        lay.addLayout(meta_row)
 
         self.update_theme(palette)
 
+    def _render_idle_thumb(self) -> None:
+        p = self._palette
+        ico_name = {
+            "youtube": "video",
+            "twitch": "live",
+            "kick": "kick",
+            "music": "music",
+        }.get(self.slot_kind, "video")
+        self.thumb_lbl.setPixmap(render_icon(ico_name, p.text2, 26).pixmap(26, 26))
+
     def handle_thumb_ready(self, url: str, pix: QPixmap) -> None:
         if url and url == self._thumb_url and not pix.isNull():
-            self.thumb_lbl.setPixmap(_rounded_pixmap(pix, 76, 46, 7))
+            self.thumb_lbl.setPixmap(_rounded_pixmap(pix, self.THUMB_W, self.THUMB_H, 10))
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._friend_online and (
+            self._has_media or self._joined
+        ):
+            self.action_clicked.emit(self.deck)
+            event.accept()
+            return
+        super().mousePressEvent(event)
 
     def set_data(
         self,
@@ -204,15 +226,21 @@ class _WatchPartySubCard(QFrame):
         has_media = self._state is not None and bool(
             self._state.get("video_id") or self._state.get("title")
         )
+        self._has_media = has_media
+        self.setCursor(
+            Qt.CursorShape.PointingHandCursor
+            if (self._friend_online and (has_media or self._joined))
+            else Qt.CursorShape.ArrowCursor
+        )
 
         self.live_lbl.setVisible(self.slot_kind in ("twitch", "kick") and has_media)
 
         if self.slot_kind == "kick":
             self.badge_lbl.setText("Kick")
-            self.ico_lbl.setPixmap(render_icon("kick", "#53FC18", 15).pixmap(15, 15))
+            self.ico_lbl.setPixmap(render_icon("kick", "#53FC18", 14).pixmap(14, 14))
         elif self.slot_kind == "twitch":
             self.badge_lbl.setText("Twitch")
-            self.ico_lbl.setPixmap(render_icon("live", "#A855F7", 15).pixmap(15, 15))
+            self.ico_lbl.setPixmap(render_icon("live", "#A855F7", 14).pixmap(14, 14))
 
         if not has_media:
             empty_msg = {
@@ -222,12 +250,14 @@ class _WatchPartySubCard(QFrame):
                 "music": "Sin música sonando",
             }[self.slot_kind]
             self.title_lbl.setText(empty_msg)
+            self.title_lbl.setStyleSheet(
+                f"font-size: 12.5px; font-weight: 500; color: {self._palette.text2}; background: transparent;"
+            )
             self.sub_lbl.setText("Desconectado" if not friend_online else "Nada reproduciendo")
             self.time_lbl.setText("")
             self._thumb_url = ""
             self._thumb_key = ""
-            self.thumb_lbl.clear()
-            self.thumb_lbl.setText("—")
+            self._render_idle_thumb()
             self.join_btn.setVisible(friend_online and joined_this_deck)
             self.join_btn.setText("Salir")
             self.join_btn.setProperty("active", "true" if joined_this_deck else "false")
@@ -239,6 +269,9 @@ class _WatchPartySubCard(QFrame):
         author = str(self._state.get("author") or "")
         game = str(self._state.get("game_name") or "")
         self.title_lbl.setText(title)
+        self.title_lbl.setStyleSheet(
+            f"font-size: 13px; font-weight: 600; color: {self._palette.text}; background: transparent;"
+        )
         if self.slot_kind == "kick":
             sub = f"{author} · {game}" if game and author else (author or game or "Directo en Kick")
         elif self.slot_kind == "twitch":
@@ -251,21 +284,21 @@ class _WatchPartySubCard(QFrame):
         if thumb != self._thumb_url:
             self._thumb_url = thumb
             self._thumb_key = ""
-            self.thumb_lbl.clear()
+            self._render_idle_thumb()
             if thumb and self._thumb_cache is not None:
-                sz = QSize(76, 46)
-                self._thumb_key = self._thumb_cache._make_key(thumb, sz, False, radius=7)
-                pix = self._thumb_cache.get_or_fetch(thumb, sz, circular=False, radius=7)
+                sz = QSize(self.THUMB_W, self.THUMB_H)
+                self._thumb_key = self._thumb_cache._make_key(thumb, sz, False, radius=10)
+                pix = self._thumb_cache.get_or_fetch(thumb, sz, circular=False, radius=10)
                 if pix is not None and not pix.isNull():
                     self.thumb_lbl.setPixmap(pix)
 
         self.join_btn.setVisible(friend_online)
         if joined_this_deck:
-            self.join_btn.setText("Salir de sala")
+            self.join_btn.setText("Salir")
         elif self.slot_kind in ("twitch", "kick"):
             self.join_btn.setText("Ver juntos")
         elif self.slot_kind == "music":
-            self.join_btn.setText("Escuchar juntos")
+            self.join_btn.setText("Escuchar")
         else:
             self.join_btn.setText("Unirse")
         self.join_btn.setProperty("active", "true" if joined_this_deck else "false")
@@ -282,17 +315,17 @@ class _WatchPartySubCard(QFrame):
             if paused:
                 self.time_lbl.setText("En pausa")
             elif vc > 0:
-                self.time_lbl.setText(f"En vivo · {vc:,} espectadores".replace(",", "."))
+                self.time_lbl.setText(f"{vc:,} esp.".replace(",", "."))
             else:
-                self.time_lbl.setText("En vivo ahora")
+                self.time_lbl.setText("En vivo")
             return
         pos = compute_live_position(self._state)
         dur = float(self._state.get("duration_sec") or 0.0)
         pos_txt = format_duration(pos) or "0:00"
         dur_txt = format_duration(dur) if dur > 0 else ""
-        prefix = "Pausado" if self._state.get("paused") else "Reproduciendo"
+        prefix = "Pausado · " if self._state.get("paused") else ""
         self.time_lbl.setText(
-            f"{prefix} · {pos_txt} / {dur_txt}" if dur_txt else f"{prefix} · {pos_txt}"
+            f"{prefix}{pos_txt} / {dur_txt}" if dur_txt else f"{prefix}{pos_txt}"
         )
 
     def update_theme(self, palette: ThemePalette) -> None:
@@ -301,13 +334,22 @@ class _WatchPartySubCard(QFrame):
             "youtube": ("video", palette.accent),
             "twitch": ("live", "#A855F7"),
             "kick": ("kick", "#53FC18"),
-            "music": ("music", palette.accent),
+            "music": ("music", palette.tertiary),
         }.get(self.slot_kind, ("video", palette.accent))
-        self.ico_lbl.setPixmap(render_icon(ico_name, ico_color, 15).pixmap(15, 15))
+        self.ico_lbl.setPixmap(render_icon(ico_name, ico_color, 14).pixmap(14, 14))
         self.thumb_lbl.setStyleSheet(
             f"background-color: {palette.surface1}; color: {palette.text2}; "
-            f"border: 1px solid {palette.border}; border-radius: 7px; font-size: 11px;"
+            "border: none; border-radius: 10px;"
         )
+        if not self._has_media:
+            self._render_idle_thumb()
+            self.title_lbl.setStyleSheet(
+                f"font-size: 12.5px; font-weight: 500; color: {palette.text2}; background: transparent;"
+            )
+        else:
+            self.title_lbl.setStyleSheet(
+                f"font-size: 13px; font-weight: 600; color: {palette.text}; background: transparent;"
+            )
 
 
 class _WatchPartyFriendCard(QFrame):
@@ -324,7 +366,7 @@ class _WatchPartyFriendCard(QFrame):
         palette: ThemePalette,
         thumb_cache: ThumbnailCache | None,
         *,
-        expanded: bool = False,
+        expanded: bool = True,
         joined_video_host: str = "",
         joined_music_host: str = "",
         parent: QWidget | None = None,
@@ -342,7 +384,7 @@ class _WatchPartyFriendCard(QFrame):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 12, 14, 12)
+        root.setContentsMargins(4, 12, 4, 16)
         root.setSpacing(10)
 
         self.header_row = _FriendHeaderRow()
@@ -680,7 +722,7 @@ class WatchPartyPanel(QWidget):
         self.thumb_cache = thumb_cache
 
         self._friends: list[dict[str, Any]] = []
-        self._expanded_codes: set[str] = set()
+        self._collapsed_codes: set[str] = set()
         self._cards: dict[str, _WatchPartyFriendCard] = {}
         self._rendered_order: list[str] = []
         self._friends_dirty: bool = False
@@ -924,16 +966,19 @@ class WatchPartyPanel(QWidget):
         super().hideEvent(event)
 
     def _refresh_tick_timer(self) -> None:
-        if self.isVisible() and bool(self._expanded_codes):
+        has_open = self.isVisible() and any(
+            str(f.get("code") or "").upper() not in self._collapsed_codes
+            for f in self._friends
+        )
+        if has_open:
             if not self._tick_timer.isActive():
                 self._tick_timer.start()
         else:
             self._tick_timer.stop()
 
     def _on_live_tick(self) -> None:
-        for code in list(self._expanded_codes):
-            card = self._cards.get(code)
-            if card is not None:
+        for code, card in list(self._cards.items()):
+            if code not in self._collapsed_codes:
                 card.refresh_live_timers()
 
     def _copy_my_code(self) -> None:
@@ -1053,18 +1098,18 @@ class WatchPartyPanel(QWidget):
         if state == "connected":
             self.status_pill.setText("● En línea")
             self.status_pill.setStyleSheet(
-                f"color: #4ADE80; background: {self.palette.surface2};"
+                f"color: {self.palette.success}; background: {self.palette.surface2};"
             )
         elif state == "connecting":
             self.status_pill.setText("Conectando...")
             self.status_pill.setStyleSheet(
-                f"color: #FACC15; background: {self.palette.surface2};"
+                f"color: {self.palette.tertiary}; background: {self.palette.surface2};"
             )
         else:
             txt = f"Sin conexión ({detail})" if detail else "Sin conexión"
             self.status_pill.setText(txt[:44])
             self.status_pill.setStyleSheet(
-                f"color: #F87171; background: {self.palette.surface2};"
+                f"color: {self.palette.danger}; background: {self.palette.surface2};"
             )
 
     def set_joined_hosts(self, *, video_host: str = "", music_host: str = "") -> None:
@@ -1167,7 +1212,7 @@ class WatchPartyPanel(QWidget):
                 f,
                 self.palette,
                 self.thumb_cache,
-                expanded=(code in self._expanded_codes),
+                expanded=(code not in self._collapsed_codes),
                 joined_video_host=self._joined_video_host,
                 joined_music_host=self._joined_music_host,
                 parent=self,
@@ -1186,9 +1231,9 @@ class WatchPartyPanel(QWidget):
     def _on_card_expanded_toggled(self, code: str, expanded: bool) -> None:
         c = str(code or "").upper()
         if expanded:
-            self._expanded_codes.add(c)
+            self._collapsed_codes.discard(c)
         else:
-            self._expanded_codes.discard(c)
+            self._collapsed_codes.add(c)
         self._refresh_tick_timer()
 
     def refresh_from_config(self, conn_state: tuple[str, str] | None = None) -> None:

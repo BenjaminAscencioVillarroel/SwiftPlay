@@ -19,11 +19,11 @@ from swiftplay.sound_effects import (
     SOUND_EVENTS,
     VALID_SOUND_PACKS,
 )
-from swiftplay.themes import THEMES
+from swiftplay.themes import LEGACY_THEME_MAP, THEMES, normalize_hex_color
 
 VALID_SPEEDS: tuple[float, ...] = (1.0, 1.5, 2.0, 2.5)
 VALID_QUALITIES: tuple[str, ...] = ("360p", "480p", "720p", "1080p")
-VALID_THEMES: tuple[str, ...] = tuple(THEMES.keys())
+VALID_THEMES: tuple[str, ...] = tuple(THEMES.keys()) + ("custom",)
 VALID_DISCORD_NS: tuple[str, ...] = ("off", "webrtc", "ai", "ai_max")
 VALID_DISCORD_OVERLAY_MODES: tuple[str, ...] = ("off", "status", "full")
 VALID_DISCORD_SOUND_PACKS: tuple[str, ...] = VALID_SOUND_PACKS
@@ -39,6 +39,7 @@ VOICE_FX_PRESETS: dict[str, tuple[str, int, int, int, int]] = {
     "custom": ("Personalizado", 0, 0, 0, 0),
 }
 VALID_NOTIFY_COLORS: tuple[str, ...] = (
+    "theme",
     "purple",
     "indigo",
     "blue",
@@ -80,6 +81,7 @@ def validate_quality(value: str) -> str:
 
 def validate_theme(value: str) -> str:
     key = str(value or "").strip().lower()
+    key = LEGACY_THEME_MAP.get(key, key)
     return key if key in VALID_THEMES else "matte_silver"
 
 
@@ -114,6 +116,9 @@ def normalize_watchparty_relay_url(raw: str) -> str:
 @dataclass
 class AppConfig:
     theme: str = "matte_silver"
+    custom_theme_base: str = "#111318"
+    custom_theme_secondary: str = "#6366F1"
+    custom_theme_tertiary: str = "#F59E0B"
     audio_normalization: bool = False
     auto_pause_other_player: bool = True
     video_quality: str = "720p"
@@ -181,6 +186,9 @@ class AppConfig:
 
     def __post_init__(self) -> None:
         self.theme = validate_theme(self.theme)
+        self.custom_theme_base = normalize_hex_color(self.custom_theme_base, "#111318")
+        self.custom_theme_secondary = normalize_hex_color(self.custom_theme_secondary, "#6366F1")
+        self.custom_theme_tertiary = normalize_hex_color(self.custom_theme_tertiary, "#F59E0B")
         self.audio_normalization = bool(self.audio_normalization)
         self.auto_pause_other_player = bool(self.auto_pause_other_player)
         self.video_quality = validate_quality(self.video_quality)

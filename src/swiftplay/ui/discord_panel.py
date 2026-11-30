@@ -493,7 +493,7 @@ class _ChatHoverToolbar(QFrame):
         self._msg: dict[str, Any] = {}
         self.setObjectName("ChatHoverToolbar")
         self.setStyleSheet(
-            f"QFrame#ChatHoverToolbar {{ background-color: #17191E; "
+            f"QFrame#ChatHoverToolbar {{ background-color: {palette.surface2}; "
             f"border: 1px solid {palette.border_bright}; border-radius: 8px; }}"
         )
         lay = QHBoxLayout(self)
@@ -538,7 +538,7 @@ class _ChatHoverToolbar(QFrame):
     def update_theme(self, palette: ThemePalette) -> None:
         self._palette = palette
         self.setStyleSheet(
-            f"QFrame#ChatHoverToolbar {{ background-color: #17191E; "
+            f"QFrame#ChatHoverToolbar {{ background-color: {palette.surface2}; "
             f"border: 1px solid {palette.border_bright}; border-radius: 8px; }}"
         )
         self.reply_btn.setIcon(render_icon("reply", palette.text, 14))
@@ -639,9 +639,9 @@ class _ChatMessageRow(QFrame):
             r_author_esc = html.escape(r_author or "mensaje original")
             r_snippet = html.escape(r_content[:90].replace("\n", " "))
             rep_txt = (
-                f"<span style='color:#9299A8;'>╭ ↩ <b>@{r_author_esc}</b>: {r_snippet}</span>"
+                f"<span style='color:{palette.text2};'>╭ ↩ <b>@{r_author_esc}</b>: {r_snippet}</span>"
                 if r_snippet
-                else f"<span style='color:#9299A8;'>╭ ↩ @{r_author_esc}</span>"
+                else f"<span style='color:{palette.text2};'>╭ ↩ @{r_author_esc}</span>"
             )
             rep_lbl = QLabel(rep_txt, self)
             rep_lbl.setTextFormat(Qt.TextFormat.RichText)
@@ -727,9 +727,9 @@ class _ChatMessageRow(QFrame):
             if raw_content:
                 body_html = html.escape(raw_content).replace("\n", "<br>")
                 if is_edited:
-                    body_html += " <span style='color:#7E8696; font-size:11px;'>(editado)</span>"
+                    body_html += f" <span style='color:{palette.text2}; font-size:11px;'>(editado)</span>"
             else:
-                body_html = "<span style='color:#9299A8; font-style:italic;'>(contenido multimedia o embed)</span>"
+                body_html = f"<span style='color:{palette.text2}; font-style:italic;'>(contenido multimedia o embed)</span>"
             body = QLabel(body_html, self)
             body.setTextFormat(Qt.TextFormat.RichText)
             body.setWordWrap(True)
@@ -737,9 +737,10 @@ class _ChatMessageRow(QFrame):
                 Qt.TextInteractionFlag.TextSelectableByMouse
                 | Qt.TextInteractionFlag.TextSelectableByKeyboard
             )
+            sel_txt = palette.active_text or palette.text
             body.setStyleSheet(
-                "QLabel { background: transparent; border: none; color: #D8DEE9; font-size: 13px; "
-                "selection-background-color: #3A3F4B; selection-color: #FFFFFF; }"
+                f"QLabel {{ background: transparent; border: none; color: {palette.text}; font-size: 13px; "
+                f"selection-background-color: {palette.active_bg}; selection-color: {sel_txt}; }}"
             )
             body.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             body.customContextMenuRequested.connect(
@@ -806,8 +807,8 @@ class _ChatMessageRow(QFrame):
                 else:
                     thumb_lbl.setText(f"🖼️ {meta_txt}  (clic para ver)")
                     thumb_lbl.setStyleSheet(
-                        "background-color: #14161A; color: #B8C0CE; "
-                        "border: 1px solid #272B33; border-radius: 8px; padding: 6px 10px;"
+                        f"background-color: {palette.surface2}; color: {palette.text2}; "
+                        f"border: 1px solid {palette.border}; border-radius: 8px; padding: 6px 10px;"
                     )
                     if thumb_registry is not None:
                         thumb_registry.setdefault(raw_url, []).append(thumb_lbl)
@@ -863,16 +864,17 @@ class _ChatMessageRow(QFrame):
         outer.addLayout(main_row)
 
     def _apply_row_style(self, hovered: bool) -> None:
+        p = self._palette
         if hovered:
             self.setStyleSheet(
-                "QFrame#ChatMessageRow { background-color: rgba(255, 255, 255, 12); border: none; border-radius: 6px; }"
+                f"QFrame#ChatMessageRow {{ background-color: {p.subtle_fill}; border: none; border-radius: 6px; }}"
             )
         else:
             self.setStyleSheet(
                 "QFrame#ChatMessageRow { background-color: transparent; border: none; border-radius: 6px; }"
             )
         if self.hover_time_lbl is not None:
-            col = "#7E8696" if hovered else "transparent"
+            col = p.text2 if hovered else "transparent"
             self.hover_time_lbl.setStyleSheet(
                 f"background: transparent; border: none; color: {col}; font-size: 10px; padding-top: 2px;"
             )
@@ -1135,7 +1137,7 @@ class _ChatMessagesView(QScrollArea):
                     div = QLabel(f"─── {dlabel} ───", self.container)
                     div.setAlignment(Qt.AlignmentFlag.AlignCenter)
                     div.setStyleSheet(
-                        "background: transparent; border: none; color: #9299A8; "
+                        f"background: transparent; border: none; color: {self._palette.text2}; "
                         "font-size: 11px; padding: 6px 0 4px 0;"
                     )
                     self._lay.insertWidget(self._lay.count() - 1, div)
@@ -1203,7 +1205,7 @@ class _ChatMessagesView(QScrollArea):
             div = QLabel(f"─── {dlabel} ───", self.container)
             div.setAlignment(Qt.AlignmentFlag.AlignCenter)
             div.setStyleSheet(
-                "background: transparent; border: none; color: #9299A8; "
+                f"background: transparent; border: none; color: {self._palette.text2}; "
                 "font-size: 11px; padding: 6px 0 4px 0;"
             )
             self._lay.insertWidget(self._lay.count() - 1, div)
@@ -2094,7 +2096,7 @@ class _ScreenShareSetupDialog(QDialog):
         self.targets_list.setStyleSheet(
             "QListWidget { background: transparent; border: none; outline: none; }"
             "QListWidget::item { padding: 4px 6px; border-radius: 6px; }"
-            "QListWidget::item:hover { background-color: #24272F; }"
+            f"QListWidget::item:hover {{ background-color: {palette.row_hover}; }}"
         )
         for cid, cname in text_channels:
             it = QListWidgetItem(f"# {cname.lstrip('# ')}  ·  Canal")
@@ -3421,11 +3423,12 @@ class DiscordVoicePanel(QWidget):
         self.members_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.members_list.setWordWrap(True)
         self.members_list.setIconSize(self._LIST_AVATAR_SIZE)
+        sel_txt = self.palette.active_text or self.palette.text
         self.members_list.setStyleSheet(
             "QListWidget { background: transparent; border: none; outline: none; }"
             "QListWidget::item { padding: 5px 6px; border-radius: 7px; border: 1px solid transparent; }"
-            "QListWidget::item:selected { background-color: #262A32; color: #F1F3F6; "
-            "border: 1px solid #CFD5DF; font-weight: 700; }"
+            f"QListWidget::item:selected {{ background-color: {self.palette.active_bg}; color: {sel_txt}; "
+            f"border: 1px solid {self.palette.accent}; font-weight: 700; }}"
         )
         self.members_list.setToolTip("Miembros del canal o servidor (clic derecho o doble clic para DM)")
         self.members_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -3761,21 +3764,7 @@ class DiscordVoicePanel(QWidget):
                 pass
 
     def _animate_center_widget(self, widget: QWidget | None) -> None:
-        if widget is None or not self.isVisible():
-            return
-        if widget is self.voice_pane and self._screen_viewer_active:
-            try:
-                self._center_fade_anim.stop()
-            except RuntimeError:
-                pass
-            if self._fade_target_widget is not None:
-                try:
-                    self._fade_target_widget.setGraphicsEffect(None)
-                except RuntimeError:
-                    pass
-                self._fade_target_widget = None
-            self.schedule_screen_viewer_refresh(45)
-            return
+        # Cambio 100% instantáneo (0 ms) sin QGraphicsOpacityEffect en CPU.
         try:
             self._center_fade_anim.stop()
         except RuntimeError:
@@ -3786,11 +3775,8 @@ class DiscordVoicePanel(QWidget):
             except RuntimeError:
                 pass
             self._fade_target_widget = None
-        eff = QGraphicsOpacityEffect(widget)
-        eff.setOpacity(0.84)
-        widget.setGraphicsEffect(eff)
-        self._fade_target_widget = widget
-        self._center_fade_anim.start()
+        if widget is self.voice_pane and self._screen_viewer_active and self.isVisible():
+            self.schedule_screen_viewer_refresh(45)
 
     def _sync_center_panes(self, *, animate: bool = False) -> None:
         if self._chat_pane_visible:
@@ -3992,10 +3978,11 @@ class DiscordVoicePanel(QWidget):
             self.remote_dismiss_btn,
         ):
             btn.setIcon(close_ico)
+        sel_txt = p.active_text or p.text
         self.members_list.setStyleSheet(
             f"QListWidget {{ background: transparent; border: none; outline: none; }}"
             f"QListWidget::item {{ padding: 5px 6px; border-radius: 7px; border: 1px solid transparent; }}"
-            f"QListWidget::item:selected {{ background-color: {p.active_bg}; color: {p.text}; "
+            f"QListWidget::item:selected {{ background-color: {p.active_bg}; color: {sel_txt}; "
             f"border: 1px solid {p.accent}; font-weight: 700; }}"
         )
         self._sync_screen_share_icons()

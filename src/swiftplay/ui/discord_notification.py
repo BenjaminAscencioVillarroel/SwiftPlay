@@ -79,7 +79,7 @@ class DiscordMessageToast(QWidget):
     ) -> None:
         super().__init__(parent)
         self._palette = palette
-        self._notify_spec: NotifyColorSpec = get_notification_color(notify_color)
+        self._notify_spec: NotifyColorSpec = get_notification_color(notify_color, palette=palette)
         self._thumb_cache = thumb_cache
         self._thumb_connected = False
         self._avatar_url: str = ""
@@ -178,7 +178,7 @@ class DiscordMessageToast(QWidget):
 
     def _apply_colors(self) -> None:
         nc = self._notify_spec
-        hdr_color = self._palette.accent if self._use_theme_accent else self._palette.text
+        hdr_color = self._palette.tertiary if self._use_theme_accent else self._palette.text
         self.header_lbl.setStyleSheet(
             f"background-color: transparent; color: {hdr_color}; font-size: 12px; font-weight: 600;"
         )
@@ -202,17 +202,17 @@ class DiscordMessageToast(QWidget):
             self.app_icon_lbl.setStyleSheet(
                 f"background-color: {nc.badge_bg}; border: none; border-radius: 5px;"
             )
-        self.close_btn.setIcon(render_icon("close", "#9299A8", 12))
+        self.close_btn.setIcon(render_icon("close", self._palette.text2, 12))
         self.close_btn.setStyleSheet(
             "QPushButton { background-color: transparent; border: none; border-radius: 11px; padding: 0px; }"
-            "QPushButton:hover { background-color: rgba(255, 255, 255, 22); }"
+            f"QPushButton:hover {{ background-color: {self._palette.subtle_fill_hover}; }}"
         )
         if self.isVisible():
             self.update()
 
     def update_theme(self, palette: ThemePalette, notify_color: str = "purple") -> None:
         self._palette = palette
-        self._notify_spec = get_notification_color(notify_color)
+        self._notify_spec = get_notification_color(notify_color, palette=palette)
         self._apply_colors()
 
     def _apply_win32_no_activate(self, *, force_topmost: bool = False) -> None:
@@ -435,14 +435,14 @@ class DiscordMessageToast(QWidget):
         bg.setAlpha(246)
         painter.setBrush(bg)
 
-        border = QColor(self._palette.accent if self._use_theme_accent else self._palette.border_bright)
+        border = QColor(self._palette.tertiary if self._use_theme_accent else self._palette.border_bright)
         if self._use_theme_accent:
             border.setAlpha(205)
         painter.setPen(QPen(border, 1.5 if self._use_theme_accent else 1.2))
         painter.drawRoundedRect(rect, 12.0, 12.0)
 
-        # Franja superior con acento del tema (para Chats) o color de notificación Discord
-        accent = QColor(self._palette.accent if self._use_theme_accent else self._notify_spec.border)
+        # Franja superior con Color 3 del tema (para Chats) o color de notificación Discord
+        accent = QColor(self._palette.tertiary if self._use_theme_accent else self._notify_spec.border)
         accent.setAlpha(235 if self._use_theme_accent else 150)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(accent)

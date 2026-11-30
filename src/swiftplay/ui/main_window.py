@@ -863,7 +863,7 @@ class MainWindow(QMainWindow):
         self.restart_btn = QPushButton(" Reiniciar")
         self.restart_btn.setObjectName("NavBtn")
         self.restart_btn.setToolTip(
-            "Reiniciar SwiftPlay limpiamente (sin tener que cerrar y abrir Actualizar_Ruta)"
+            "Actualizar y reiniciar SwiftPlay (ejecuta Actualizar_Ruta.bat: descarga cambios de GitHub, sincroniza entorno y relanza la app)"
         )
         self.restart_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.restart_btn.clicked.connect(self.restart_app)
@@ -2486,13 +2486,22 @@ class MainWindow(QMainWindow):
     def apply_theme(self, theme_key: str = "matte_silver") -> None:
         self.cfg.theme = validate_theme(theme_key)
         save_config(self.cfg)
-        self.palette = get_theme(self.cfg.theme)
+        self.palette = get_theme(
+            self.cfg.theme,
+            custom_base=self.cfg.custom_theme_base,
+            custom_secondary=self.cfg.custom_theme_secondary,
+            custom_tertiary=self.cfg.custom_theme_tertiary,
+        )
         p = self.palette
         if hasattr(self, "_sidebar_indicator"):
             self._sidebar_indicator.set_accent(p.accent)
 
         qss = build_stylesheet(
-            self.cfg.theme, notify_color=self.cfg.discord_notify_color
+            self.cfg.theme,
+            notify_color=self.cfg.discord_notify_color,
+            custom_base=self.cfg.custom_theme_base,
+            custom_secondary=self.cfg.custom_theme_secondary,
+            custom_tertiary=self.cfg.custom_theme_tertiary,
         )
         app = QApplication.instance()
         if app is not None:
@@ -2500,7 +2509,7 @@ class MainWindow(QMainWindow):
         else:
             self.setStyleSheet(qss)
 
-        apply_windows_dark_titlebar(int(self.winId()), p.base)
+        apply_windows_dark_titlebar(int(self.winId()), p.base, is_light=p.is_light)
 
         self.nav_yt.setIcon(render_icon("video", p.text, 17))
         self.nav_wl.setIcon(render_icon("bookmark", p.text, 17))
@@ -2515,14 +2524,14 @@ class MainWindow(QMainWindow):
         if hasattr(self, "nav_watchparty"):
             self.nav_watchparty.setIcon(render_icon("watchparty", p.text, 17))
         if hasattr(self, "wp_nav_eye_ico"):
-            self.wp_nav_eye_ico.setPixmap(render_icon("eye", p.accent, 14).pixmap(14, 14))
+            self.wp_nav_eye_ico.setPixmap(render_icon("eye", p.tertiary, 14).pixmap(14, 14))
             self.wp_nav_eye_cnt.setStyleSheet(
                 f"font-size: 11px; font-weight: 700; padding-bottom: 1px; color: {p.text}; background: transparent;"
             )
         if hasattr(self, "wp_mini_eye_ico"):
-            self.wp_mini_eye_ico.setPixmap(render_icon("eye", p.accent, 14).pixmap(14, 14))
+            self.wp_mini_eye_ico.setPixmap(render_icon("eye", p.tertiary, 14).pixmap(14, 14))
         if hasattr(self, "wp_bar_eye_ico"):
-            self.wp_bar_eye_ico.setPixmap(render_icon("eye", p.accent, 15).pixmap(15, 15))
+            self.wp_bar_eye_ico.setPixmap(render_icon("eye", p.tertiary, 15).pixmap(15, 15))
         if hasattr(self, "wp_restore_close_btn"):
             self.wp_restore_close_btn.setIcon(render_icon("close", p.text2, 13))
         if hasattr(self, "watchparty_panel"):
@@ -2538,7 +2547,7 @@ class MainWindow(QMainWindow):
             self.restart_btn.setIcon(render_icon("refresh", p.text2, 16))
         self.search_btn.setIcon(render_icon("search", p.text, 16))
         self.back_to_video_btn.setIcon(render_icon("video", p.text, 15))
-        self.close_media_btn.setIcon(render_icon("close", "#F87171", 13))
+        self.close_media_btn.setIcon(render_icon("close", p.danger, 13))
         self.continue_banner.update_theme(p)
         self.toast_lbl.update_theme(p)
         self._sync_discord_sidebar_card()
@@ -2601,6 +2610,7 @@ class MainWindow(QMainWindow):
             self.wl_grid._widgets,
             self.history_grid._widgets,
             self.twitch_grid._widgets,
+            self.kick_grid._widgets,
             self._music_rows,
             self._music_shelves,
             self._music_artist_rows,
@@ -3184,7 +3194,7 @@ class MainWindow(QMainWindow):
             self.discord_panel.open_notification_target(payload)
 
     def _on_discord_notify_color_changed(self, color_key: str) -> None:
-        spec = get_notification_color(color_key)
+        spec = get_notification_color(color_key, palette=self.palette)
         self.cfg.discord_notify_color = spec.key
         self.apply_theme(self.cfg.theme)
 
@@ -3434,18 +3444,12 @@ class MainWindow(QMainWindow):
                 pass
             self._page_fade_target = None
 
-    def _animate_page_fade(self, widget: QWidget | None) -> None:
-        if widget is None or not self.isVisible() or self._cleaned_up:
-            return
+    def _animate_page_fade(self, _widget: QWidget | None) -> None:
+        # Cambio 100% instantáneo (0 ms): sin QGraphicsOpacityEffect en CPU.
         self._stop_page_fade()
-        eff = QGraphicsOpacityEffect(widget)
-        eff.setOpacity(0.58)
-        widget.setGraphicsEffect(eff)
-        self._page_fade_target = widget
-        self._page_fade_anim.start()
 
     def _update_sidebar_indicator(
-        self, active_btn: QPushButton | None, *, animate: bool = True
+        self, active_btn: QPushButton | None, *, animate: bool = False
     ) -> None:
         if not hasattr(self, "_sidebar_indicator"):
             return
@@ -3463,33 +3467,14 @@ class MainWindow(QMainWindow):
         pad_y = max(5, geo.height() // 5)
         target = QRect(geo.x() + 2, geo.y() + pad_y, 4, max(12, geo.height() - pad_y * 2))
         self._sidebar_indicator.raise_()
-        if not self._sidebar_indicator.isVisible() or not animate or not self.isVisible():
-            self._sidebar_ind_anim.stop()
-            self._sidebar_indicator.setGeometry(target)
-            self._sidebar_indicator.show()
-            return
-        if self._sidebar_indicator.geometry() == target:
-            return
         self._sidebar_ind_anim.stop()
-        self._sidebar_ind_anim.setStartValue(self._sidebar_indicator.geometry())
-        self._sidebar_ind_anim.setEndValue(target)
-        self._sidebar_ind_anim.start()
+        if self._sidebar_indicator.geometry() != target:
+            self._sidebar_indicator.setGeometry(target)
+        if not self._sidebar_indicator.isVisible():
+            self._sidebar_indicator.show()
 
     def _stagger_card_entrances(self, cards: list[QWidget], max_cards: int = 10) -> None:
-        if not cards or not self.isVisible() or self._cleaned_up:
-            return
-        for idx, card in enumerate(cards[:max_cards]):
-            def _play(c: QWidget = card) -> None:
-                if self._cleaned_up or not self.isVisible():
-                    return
-                try:
-                    tw = getattr(c, "thumb_widget", None)
-                    if tw is not None and c.isVisible():
-                        tw.play_entrance()
-                except RuntimeError:
-                    pass
-
-            QTimer.singleShot(idx * 18, _play)
+        return
 
     def _switch_page(self, page_idx: int) -> None:
         if self._is_fullscreen and page_idx != self.PAGE_VIDEO_PLAYER:
@@ -9167,7 +9152,7 @@ class MainWindow(QMainWindow):
             app.quit()
 
     def restart_app(self) -> None:
-        """Guarda el estado actual y reinicia SwiftPlay limpiamente."""
+        """Guarda el estado actual, ejecuta Actualizar_Ruta.bat y reinicia SwiftPlay."""
         self.persist_session_state(force=True)
         try:
             save_config(self.cfg)
