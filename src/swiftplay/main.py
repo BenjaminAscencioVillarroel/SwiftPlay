@@ -36,6 +36,18 @@ IPC_SERVER_NAME = (
 )
 
 
+def _build_launch_command(extra_args: Sequence[str] = ()) -> list[str]:
+    """Construye el comando base de lanzamiento sin consola preservando argumentos."""
+    exe_path = Path(sys.executable)
+    if sys.platform == "win32" and exe_path.name.lower() == "python.exe":
+        cand = exe_path.with_name("pythonw.exe")
+        if cand.exists():
+            exe_path = cand
+    if LAUNCH_SCRIPT_PATH.exists():
+        return [str(exe_path), str(LAUNCH_SCRIPT_PATH), *extra_args]
+    return [str(exe_path), "-m", "swiftplay.main", *extra_args]
+
+
 def build_restart_command(argv: Sequence[str] | None = None) -> list[str]:
     """Construye el comando para relanzar SwiftPlay preservando perfil y modo sin consola."""
     raw_args = list(sys.argv[1:] if argv is None else argv)
@@ -55,15 +67,18 @@ def build_restart_command(argv: Sequence[str] | None = None) -> list[str]:
         if s.startswith("--profile="):
             kept_args.append(s)
 
-    exe_path = Path(sys.executable)
-    if sys.platform == "win32" and exe_path.name.lower() == "python.exe":
-        cand = exe_path.with_name("pythonw.exe")
-        if cand.exists():
-            exe_path = cand
+    return _build_launch_command(kept_args)
 
-    if LAUNCH_SCRIPT_PATH.exists():
-        return [str(exe_path), str(LAUNCH_SCRIPT_PATH), *kept_args]
-    return [str(exe_path), "-m", "swiftplay.main", *kept_args]
+
+def build_test_instance_command(
+    profile_name: str = "test", initial_page: str = "watchparty"
+) -> list[str]:
+    """Construye el comando para abrir una instancia aislada de prueba (--profile)."""
+    clean_prof = "".join(
+        ch for ch in str(profile_name or "").strip() if ch.isalnum() or ch in ("-", "_")
+    ).strip("_-")[:32] or "test"
+    page = str(initial_page or "watchparty").strip().lower() or "watchparty"
+    return _build_launch_command(["--profile", clean_prof, "--page", page])
 
 
 def build_updater_restart_command(argv: Sequence[str] | None = None) -> tuple[list[str], int]:

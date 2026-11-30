@@ -183,7 +183,9 @@ class MediaPlayer(QObject):
                 demuxer_lavf_analyzeduration=0.5,
                 demuxer_donate_buffer="no",
                 demuxer_hysteresis_secs=3,
-                hr_seek="yes",
+                hr_seek="always",
+                hr_seek_demuxer_offset=2.0,
+                audio_stream_silence="yes",
                 stream_buffer_size="512KiB",
                 audio_buffer=0.2,
                 demuxer_lavf_o=(
@@ -422,6 +424,7 @@ class MediaPlayer(QObject):
                     "reconnect=1,reconnect_streamed=1,reconnect_delay_max=3"
                 )
                 player["framedrop"] = "vo"
+                player["audio-stream-silence"] = "no"
                 player.start = "none"
                 player.speed = 1.0
             elif live_flag and not live_seekable:
@@ -440,6 +443,7 @@ class MediaPlayer(QObject):
                 player["demuxer-lavf-o"] = (
                     "reconnect=1,reconnect_streamed=1,reconnect_delay_max=3"
                 )
+                player["audio-stream-silence"] = "no"
                 player.start = "none"
                 player.speed = 1.0
             elif live_flag and live_seekable:
@@ -458,6 +462,9 @@ class MediaPlayer(QObject):
                 player["demuxer-lavf-o"] = (
                     "reconnect=1,reconnect_streamed=1,reconnect_delay_max=3"
                 )
+                player["hr-seek"] = "always"
+                player["hr-seek-demuxer-offset"] = 2.0
+                player["audio-stream-silence"] = "yes"
                 player.start = "none"
                 player.speed = self._speed
             else:
@@ -471,7 +478,9 @@ class MediaPlayer(QObject):
                 player["demuxer-lavf-probesize"] = 1048576
                 player["demuxer-lavf-analyzeduration"] = 0.5
                 player["audio-buffer"] = 0.2
-                player["hr-seek"] = "yes"
+                player["hr-seek"] = "always"
+                player["hr-seek-demuxer-offset"] = 2.0
+                player["audio-stream-silence"] = "yes"
                 player["demuxer-max-bytes"] = (
                     "8MiB" if self._is_audio_only_instance else "32MiB"
                 )
@@ -562,12 +571,12 @@ class MediaPlayer(QObject):
     def seek(self, seconds: float) -> None:
         with self._lock:
             if not self._shutdown and self._mpv is not None:
-                self._mpv.seek(max(0.0, float(seconds)), "absolute")
+                self._mpv.seek(max(0.0, float(seconds)), "absolute+exact")
 
     def seek_relative(self, delta: float) -> None:
         with self._lock:
             if not self._shutdown and self._mpv is not None:
-                self._mpv.seek(float(delta), "relative")
+                self._mpv.seek(float(delta), "relative+exact")
 
     def set_volume(self, volume: int) -> None:
         vol = max(0, min(100, int(volume)))

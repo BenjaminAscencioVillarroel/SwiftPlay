@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -259,6 +260,8 @@ class WatchPartyChatPanel(QWidget):
         self._conn_state: str = "disconnected"
         self._conn_detail: str = ""
         self._server_supports_dm: bool | None = None
+        self._stick_to_bottom: bool = True
+        self._force_bottom_until: float = 0.0
 
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 14, 18, 12)
@@ -460,6 +463,7 @@ class WatchPartyChatPanel(QWidget):
         self._chat_msgs_lay.setContentsMargins(14, 12, 14, 12)
         self._chat_msgs_lay.setSpacing(8)
 
+        self._chat_msgs_lay.addStretch(1)
         self.chat_empty_lbl = QLabel(
             "Todavía no hay mensajes con este amigo.\n"
             "Escríbele abajo para conversar."
@@ -469,9 +473,12 @@ class WatchPartyChatPanel(QWidget):
         self.chat_empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.chat_empty_lbl.setContentsMargins(12, 24, 12, 24)
         self._chat_msgs_lay.addWidget(self.chat_empty_lbl)
-        self._chat_msgs_lay.addStretch(1)
 
         self.chat_scroll.setWidget(msgs_box)
+        sb = self.chat_scroll.verticalScrollBar()
+        if sb is not None:
+            sb.rangeChanged.connect(self._on_chat_scroll_range_changed)
+            sb.valueChanged.connect(self._on_chat_scroll_value_changed)
         cc_lay.addWidget(self.chat_scroll, 1)
 
         self.pending_file_bar = QFrame()
@@ -733,10 +740,44 @@ class WatchPartyChatPanel(QWidget):
                 w.setParent(None)
                 w.deleteLater()
 
-    def _scroll_chat_to_bottom(self) -> None:
+    def _on_chat_scroll_value_changed(self, value: int) -> None:
+        sb = self.chat_scroll.verticalScrollBar()
+        if sb is None:
+            return
+        if time.monotonic() < self._force_bottom_until:
+            self._stick_to_bottom = True
+            return
+        self._stick_to_bottom = (sb.maximum() - int(value)) <= 36
+
+    def _on_chat_scroll_range_changed(self, _min_v: int, max_v: int) -> None:
+        if self._stick_to_bottom or time.monotonic() < self._force_bottom_until:
+            sb = self.chat_scroll.verticalScrollBar()
+            if sb is not None:
+                sb.setValue(int(max_v))
+
+    def _scroll_chat_to_bottom(self, *, force: bool = True) -> None:
+        if force:
+            self._stick_to_bottom = True
+            self._force_bottom_until = max(self._force_bottom_until, time.monotonic() + 0.45)
+        self._chat_msgs_lay.activate()
+        w = self.chat_scroll.widget()
+        if w is not None:
+            w.adjustSize()
         sb = self.chat_scroll.verticalScrollBar()
         if sb is not None:
             sb.setValue(sb.maximum())
+
+    def scroll_to_bottom_now(self) -> None:
+        self._stick_to_bottom = True
+        self._force_bottom_until = time.monotonic() + 0.45
+        self._scroll_chat_to_bottom(force=True)
+        QTimer.singleShot(0, self._scroll_chat_to_bottom)
+        QTimer.singleShot(45, self._scroll_chat_to_bottom)
+
+    def showEvent(self, event) -> None:  # noqa: ANN001
+        super().showEvent(event)
+        if self._active_chat_code and not self.chat_content_box.isHidden():
+            self.scroll_to_bottom_now()
 
     def _create_chat_bubble(
         self, msg: dict[str, Any], delivery_status: str = ""
@@ -941,7 +982,7 @@ class WatchPartyChatPanel(QWidget):
         self.select_friend_lbl.setVisible(False)
         self.chat_content_box.setVisible(True)
         self.chat_input.setFocus(Qt.FocusReason.OtherFocusReason)
-        QTimer.singleShot(0, self._scroll_chat_to_bottom)
+        self.scroll_to_bottom_now()
 
     def _insert_chat_bubble(
         self, msg: dict[str, Any], delivery_status: str = ""
@@ -956,8 +997,7 @@ class WatchPartyChatPanel(QWidget):
         bubble, status_lbl = self._create_chat_bubble(msg, delivery_status=delivery_status)
         if mid and status_lbl is not None:
             self._msg_status_labels[mid] = status_lbl
-        insert_pos = max(1, self._chat_msgs_lay.count() - 1)
-        self._chat_msgs_lay.insertWidget(insert_pos, bubble)
+        self._chat_msgs_lay.addWidget(bubble)
 
     def append_chat_message(
         self,
@@ -971,7 +1011,8 @@ class WatchPartyChatPanel(QWidget):
             return
         self._insert_chat_bubble(msg, delivery_status=delivery_status)
         self.chat_empty_lbl.setVisible(len(self._chat_rendered_ids) == 0)
-        QTimer.singleShot(0, self._scroll_chat_to_bottom)
+        if bool(msg.get("is_self", False)) or self._stick_to_bottom:
+            self.scroll_to_bottom_now()
 
     def sync_missing_messages(
         self,
@@ -992,7 +1033,7 @@ class WatchPartyChatPanel(QWidget):
             added += 1
         if added > 0:
             self.chat_empty_lbl.setVisible(len(self._chat_rendered_ids) == 0)
-            QTimer.singleShot(0, self._scroll_chat_to_bottom)
+            self.scroll_to_bottom_now()
         return added
 
     def update_message_status(

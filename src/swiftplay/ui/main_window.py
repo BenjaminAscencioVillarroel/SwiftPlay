@@ -3608,6 +3608,7 @@ class MainWindow(QMainWindow):
                         active_chat,
                         self.db.list_watchparty_dm_messages(active_chat, limit=100),
                     )
+                    self.watchparty_chat_panel.scroll_to_bottom_now()
                 if active_chat and self._wp_unread_by_code.pop(active_chat, 0) > 0:
                     self._refresh_watchparty_unread_ui()
                 self._sync_active_wp_chat_status()
@@ -6507,6 +6508,7 @@ class MainWindow(QMainWindow):
                 self._pause_other_if_auto("video")
                 self._active_deck = "video"
             self._wp_user_pause_intent["video"] = time.monotonic() + 2.0
+            self._wp_suppress_until["video"] = 0.0
             self.video_player.toggle_pause()
         else:
             if self._music_item is None:
@@ -6518,6 +6520,7 @@ class MainWindow(QMainWindow):
                 self._pause_other_if_auto("music")
                 self._active_deck = "music"
             self._wp_user_pause_intent["music"] = time.monotonic() + 2.0
+            self._wp_suppress_until["music"] = 0.0
             self.music_player.toggle_pause()
 
     def toggle_play_pause(self) -> None:
@@ -6692,6 +6695,7 @@ class MainWindow(QMainWindow):
             "pause" if paused else "resume",
             paused_override=paused,
             broadcast_sync=(user_intent and self._video_resolving_id is None),
+            bypass_suppress=user_intent,
         )
 
     def _on_video_buffering_changed(self, buffering: bool) -> None:
@@ -6745,6 +6749,7 @@ class MainWindow(QMainWindow):
             "pause" if paused else "resume",
             paused_override=paused,
             broadcast_sync=(user_intent and self._music_resolving_id is None),
+            bypass_suppress=user_intent,
         )
 
     # ------------------------------------------------------------------
@@ -7190,8 +7195,11 @@ class MainWindow(QMainWindow):
         known_name, _, known_av = self._wp_friend_online_and_name(from_code)
         sender_name = str(data.get("from_name") or "").strip() or known_name or from_code
         av_url = str(data.get("from_avatar_url") or "").strip() or known_av
+        raw_id = str(data.get("id") or "").strip()
+        if not raw_id:
+            raw_id = f"wp_{from_code}_{int(ts_val * 1000)}_{hash(body or str(att)) & 0xFFFF}"
         msg = {
-            "id": str(data.get("id") or "").strip(),
+            "id": raw_id,
             "friend_code": from_code,
             "sender_code": from_code,
             "sender_name": sender_name,
@@ -7972,7 +7980,8 @@ class MainWindow(QMainWindow):
         else:
             self._music_pos = target
             self.music_player.seek(target)
-        self._notify_wp_local_event(deck, "seek", pos_override=target)
+        self._wp_suppress_until[deck] = 0.0
+        self._notify_wp_local_event(deck, "seek", pos_override=target, bypass_suppress=True)
 
     def _seek_deck_relative_from_user(self, deck: Literal["video", "music"], delta: float) -> None:
         if deck == "video":
@@ -7991,7 +8000,8 @@ class MainWindow(QMainWindow):
                 new_pos = min(self._music_dur, new_pos)
             self._music_pos = new_pos
             self.music_player.seek_relative(delta)
-        self._notify_wp_local_event(deck, "seek", pos_override=new_pos)
+        self._wp_suppress_until[deck] = 0.0
+        self._notify_wp_local_event(deck, "seek", pos_override=new_pos, bypass_suppress=True)
 
     def _on_watchparty_state_received(self, payload: dict) -> None:
         if not isinstance(payload, dict):
@@ -8016,7 +8026,7 @@ class MainWindow(QMainWindow):
             return
 
         now_m = time.monotonic()
-        self._wp_suppress_until[deck] = max(self._wp_suppress_until.get(deck, 0.0), now_m + 3.0)
+        self._wp_suppress_until[deck] = max(self._wp_suppress_until.get(deck, 0.0), now_m + 1.5)
         pos = compute_live_position(state)
         want_paused = bool(state.get("paused", False))
         want_speed = max(0.5, min(2.5, float(state.get("speed") or 1.0)))
@@ -8148,6 +8158,7 @@ class MainWindow(QMainWindow):
 
         is_live_media = is_remote_stream or bool(state.get("is_live"))
         cur_paused = self._video_paused if deck == "video" else self._music_paused
+        actual_paused = bool(player.is_paused) if player.has_active_stream else cur_paused
         if not is_live_media:
             cur_pos = self._video_pos if deck == "video" else self._music_pos
             last_seek = float(self._wp_last_remote_seek_ts.get(deck, 0.0))
@@ -8174,10 +8185,12 @@ class MainWindow(QMainWindow):
                     self._music_pos = pos
                 player.seek(pos)
 
-        if not is_live_media and cur_paused != want_paused:
-            self._wp_suppress_until[deck] = max(self._wp_suppress_until[deck], now_m + 2.5)
+        need_pause_change = (cur_paused != want_paused) or (actual_paused != want_paused)
+        if not is_live_media and (need_pause_change or action in ("pause", "resume", "play")):
+            self._wp_user_pause_intent[deck] = 0.0
+            self._wp_suppress_until[deck] = max(self._wp_suppress_until[deck], now_m + 1.5)
             player.set_pause(want_paused)
-            if reason != "join":
+            if need_pause_change and reason != "join":
                 self.show_toast(
                     f"WatchParty: {updated_name} {'pausó' if want_paused else 'reanudó'}"
                 )

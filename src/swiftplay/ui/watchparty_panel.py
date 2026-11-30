@@ -99,12 +99,12 @@ class _FriendHeaderRow(QWidget):
 
 
 class _WatchPartySubCard(QFrame):
-    """Tile estilo YouTube (miniatura + título + metadata sin bordes anidados) para YT, Twitch, Kick y YT Music."""
+    """Tile horizontal estilo YouTube (miniatura izquierda, título/metadata/acción a la derecha)."""
 
     action_clicked = Signal(str)  # "video" | "music"
 
-    THUMB_W = 248
-    THUMB_H = 139
+    THUMB_W = 216
+    THUMB_H = 122
 
     def __init__(
         self,
@@ -129,19 +129,24 @@ class _WatchPartySubCard(QFrame):
         self._friend_online = False
 
         self.setObjectName("WatchPartySubCard")
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setFixedHeight(self.THUMB_H + 20)
 
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(6, 6, 6, 8)
-        lay.setSpacing(6)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 10, 12, 10)
+        lay.setSpacing(14)
 
-        # 1. Miniatura 16:9 limpia estilo YouTube
+        # Izquierda: miniatura 16:9 con margen respecto a los bordes
         self.thumb_lbl = QLabel()
         self.thumb_lbl.setFixedSize(self.THUMB_W, self.THUMB_H)
         self.thumb_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lay.addWidget(self.thumb_lbl)
+        lay.addWidget(self.thumb_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        # 2. Franja compacta: ícono plataforma + nombre + EN VIVO + botón rápido
+        # Derecha: plataforma + título + canal + tiempo + botón Unirse
+        info_col = QVBoxLayout()
+        info_col.setContentsMargins(0, 2, 0, 2)
+        info_col.setSpacing(4)
+
         plat_row = QHBoxLayout()
         plat_row.setContentsMargins(0, 0, 0, 0)
         plat_row.setSpacing(6)
@@ -159,35 +164,41 @@ class _WatchPartySubCard(QFrame):
         self.live_lbl.setVisible(False)
         plat_row.addWidget(self.live_lbl)
         plat_row.addStretch(1)
+        info_col.addLayout(plat_row)
+
+        self.title_lbl = QLabel("Sin actividad")
+        self.title_lbl.setWordWrap(True)
+        self.title_lbl.setMaximumHeight(40)
+        self.title_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.title_lbl.setStyleSheet("font-size: 13px; font-weight: 600; background: transparent;")
+        info_col.addWidget(self.title_lbl)
+
+        self.sub_lbl = QLabel("")
+        self.sub_lbl.setObjectName("MutedLabel")
+        self.sub_lbl.setMinimumWidth(0)
+        self.sub_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.sub_lbl.setStyleSheet("font-size: 11.5px; background: transparent;")
+        info_col.addWidget(self.sub_lbl)
+
+        info_col.addStretch(1)
+
+        bot_row = QHBoxLayout()
+        bot_row.setContentsMargins(0, 0, 0, 0)
+        bot_row.setSpacing(8)
+        self.time_lbl = QLabel("")
+        self.time_lbl.setObjectName("MutedLabel")
+        self.time_lbl.setStyleSheet("font-size: 11px; background: transparent;")
+        bot_row.addWidget(self.time_lbl)
+        bot_row.addStretch(1)
 
         self.join_btn = QPushButton("Unirse")
         self.join_btn.setObjectName("PillBtn")
         self.join_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.join_btn.clicked.connect(lambda: self.action_clicked.emit(self.deck))
-        plat_row.addWidget(self.join_btn)
-        lay.addLayout(plat_row)
+        bot_row.addWidget(self.join_btn)
+        info_col.addLayout(bot_row)
 
-        # 3. Título y metadata directo bajo la miniatura
-        self.title_lbl = QLabel("Sin actividad")
-        self.title_lbl.setWordWrap(True)
-        self.title_lbl.setMaximumHeight(38)
-        self.title_lbl.setStyleSheet("font-size: 13px; font-weight: 600; background: transparent;")
-        lay.addWidget(self.title_lbl)
-
-        meta_row = QHBoxLayout()
-        meta_row.setContentsMargins(0, 0, 0, 0)
-        meta_row.setSpacing(6)
-        self.sub_lbl = QLabel("")
-        self.sub_lbl.setObjectName("MutedLabel")
-        self.sub_lbl.setStyleSheet("font-size: 11px; background: transparent;")
-        meta_row.addWidget(self.sub_lbl, 1)
-
-        self.time_lbl = QLabel("")
-        self.time_lbl.setObjectName("MutedLabel")
-        self.time_lbl.setStyleSheet("font-size: 11px; background: transparent;")
-        meta_row.addWidget(self.time_lbl)
-        lay.addLayout(meta_row)
-
+        lay.addLayout(info_col, 1)
         self.update_theme(palette)
 
     def _render_idle_thumb(self) -> None:

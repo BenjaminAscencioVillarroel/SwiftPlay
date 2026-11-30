@@ -14,6 +14,16 @@ Chronological log of major milestones and design changes for AI context continui
 
 ---
 
+## 2026-11-30 (1) — Fix Scroll/Sync en Chats, Instancia de Prueba y Reorganización de Ajustes
+- **Files:** `src/swiftplay/main.py`, `src/swiftplay/ui/watchparty_chat_panel.py`, `src/swiftplay/ui/main_window.py`, `src/swiftplay/ui/settings_dialog.py`, `scripts/verify_swiftplay.py`
+- **Changes / Decisions:**
+  - **Chats siempre abajo al final y sincronización en vivo (`watchparty_chat_panel.py`, `main_window.py`):** Se reordenó el layout de burbujas con `addStretch(1)` arriba de los mensajes (anclaje inferior estilo mensajería), sticky scroll automático con `rangeChanged`/`valueChanged`, `scroll_to_bottom_now()` al abrir o entrar a `PAGE_WATCHPARTY_CHAT` (`showEvent` + `_switch_page`), e IDs determinísticos cuando un DM entrante llega sin `id`.
+  - **Botón Instancia de prueba (`main.py`, `settings_dialog.py`):** Se agregó `build_test_instance_command(...)` y el botón **Abrir instancia de prueba** (`--profile test --page watchparty`, usando `test2` si ya corre en `test`) dentro de la pestaña **Sistema**.
+  - **Reorganización de Ajustes en 6 pestañas claras (`settings_dialog.py`):** `Apariencia` | `Reproducción` | `Cuentas` (YouTube + Bot Discord DPAPI) | `Discord y Avisos` (Overlay + Notificaciones + Sonidos + Canales/Destinos) | `Atajos` | `Sistema`, con divisores finos sin cards anidadas.
+  - **Fix WatchParty control cruzado de pausa/reanudación (`main_window.py`):** Se pasa `bypass_suppress=user_intent` en `_on_video_paused_changed`/`_on_music_paused_changed` y `bypass_suppress=True` en seeks locales, limpiando `_wp_suppress_until[deck]` cuando el usuario actúa explícitamente para que si la Persona 1 pausa y la Persona 2 despausa al instante, la señal `resume` sí salga y despausa al reproductor aunque exista deriva entre `_video_paused` y `player.is_paused`.
+  - **Fix cortes de audio en seek y pausa/despausa (`player.py`):** `hr_seek="always"`, `hr_seek_demuxer_offset=2.0`, seeks `"absolute+exact"` / `"relative+exact"` (evitando desincronía `delaying audio start` entre HLS video y `audio-files`) y `audio_stream_silence="yes"` en VOD/live buscables para mantener activo WASAPI durante pausas.
+- **Verified:** `py_compile`, `scripts/verify_swiftplay.py` `[1/6]`–`[6/6]`.
+
 ## 2026-11-29 (3) — Remake Visual 3-Colores (Claro/Oscuro/Custom), Fluidez 0ms, WatchParty Estilo YouTube y Botón Reiniciar-Actualizar
 - **Files:** `src/swiftplay/paths.py`, `src/swiftplay/main.py`, `src/swiftplay/themes.py`, `src/swiftplay/config.py`, `src/swiftplay/ui/main_window.py`, `src/swiftplay/ui/widgets.py`, `src/swiftplay/ui/watchparty_panel.py`, `src/swiftplay/ui/watchparty_chat_panel.py`, `src/swiftplay/ui/discord_panel.py`, `src/swiftplay/ui/discord_notification.py`, `src/swiftplay/ui/settings_dialog.py`, `scripts/verify_swiftplay.py`
 - **Changes / Decisions:**

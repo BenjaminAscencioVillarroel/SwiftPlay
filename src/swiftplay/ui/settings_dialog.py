@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 import threading
 from importlib.metadata import PackageNotFoundError, version as pkg_version
@@ -57,7 +58,12 @@ from PySide6.QtWidgets import (
 from swiftplay.browser_auth import login_with_browser
 from swiftplay.config import AppConfig, DEFAULT_DISCORD_SOUND_VOLUMES, save_config
 from swiftplay.media_keys import parse_hotkey_string
-from swiftplay.paths import RAM_LOG_PATH
+from swiftplay.paths import (
+    APP_ROOT,
+    IS_ISOLATED_PROFILE,
+    PROFILE_NAME,
+    RAM_LOG_PATH,
+)
 from swiftplay.ram_logger import RamLogger
 from swiftplay.sound_effects import SOUND_EVENTS, SOUND_PACKS
 from swiftplay.security import (
@@ -366,6 +372,15 @@ def _make_section_line() -> QFrame:
     return line
 
 
+def _scroll_wrap(content: QWidget) -> QScrollArea:
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+    scroll.setWidget(content)
+    return scroll
+
+
 class SettingsDialog(QDialog):
     """Ventana de configuración de SwiftPlay."""
 
@@ -408,7 +423,7 @@ class SettingsDialog(QDialog):
         self._profile_avatar_url = ""
 
         self.setWindowTitle("Ajustes — SwiftPlay")
-        self.resize(660, 560)
+        self.resize(700, 580)
         self.setModal(True)
 
         root = QVBoxLayout(self)
@@ -426,11 +441,12 @@ class SettingsDialog(QDialog):
         self._tab_fade_anim.finished.connect(self._on_tab_fade_finished)
         self._sounds_accordion_anim: QPropertyAnimation | None = None
 
-        self.tabs.addTab(self._build_playback_downloads_tab(), "Reproducción y Descargas")
-        self.tabs.addTab(self._build_account_tab(), "Cuenta (DPAPI)")
+        self.tabs.addTab(self._build_appearance_tab(), "Apariencia")
+        self.tabs.addTab(self._build_playback_downloads_tab(), "Reproducción")
+        self.tabs.addTab(self._build_accounts_tab(), "Cuentas")
+        self.tabs.addTab(self._build_discord_ux_tab(), "Discord y Avisos")
+        self.tabs.addTab(self._build_discord_shortcuts_tab(), "Atajos")
         self.tabs.addTab(self._build_system_tab(), "Sistema")
-        self.tabs.addTab(self._build_discord_tab(), "Discord (DPAPI)")
-        self.tabs.addTab(self._build_discord_shortcuts_tab(), "Atajos Discord")
         self.tabs.currentChanged.connect(self._on_tab_changed)
         root.addWidget(self.tabs, 1)
 
@@ -467,14 +483,20 @@ class SettingsDialog(QDialog):
             ),
         )
 
+    def select_appearance_tab(self) -> None:
+        self.tabs.setCurrentIndex(0)
+
     def select_account_tab(self) -> None:
-        self.tabs.setCurrentIndex(1)
+        self.tabs.setCurrentIndex(2)
 
     def select_discord_tab(self) -> None:
-        self.tabs.setCurrentIndex(3)
+        self.tabs.setCurrentIndex(2 if not has_discord_token() else 3)
 
     def select_discord_shortcuts_tab(self) -> None:
         self.tabs.setCurrentIndex(4)
+
+    def select_system_tab(self) -> None:
+        self.tabs.setCurrentIndex(5)
 
     # --- Tab 1: Reproducción y Descargas ---
 
@@ -504,8 +526,10 @@ class SettingsDialog(QDialog):
         dual_hint.setWordWrap(True)
         lay.addWidget(dual_hint)
 
+        lay.addWidget(_make_section_line())
+
         audio_title = QLabel("Audio")
-        audio_title.setStyleSheet("font-size: 14px; font-weight: 700; margin-top: 6px;")
+        audio_title.setStyleSheet("font-size: 14px; font-weight: 700;")
         lay.addWidget(audio_title)
 
         self.norm_check = QCheckBox("Normalizar volumen (filtro dynaudnorm de mpv)")
@@ -521,8 +545,10 @@ class SettingsDialog(QDialog):
         norm_hint.setWordWrap(True)
         lay.addWidget(norm_hint)
 
+        lay.addWidget(_make_section_line())
+
         dl_title = QLabel("Carpetas de descarga (persistentes y separadas)")
-        dl_title.setStyleSheet("font-size: 14px; font-weight: 700; margin-top: 6px;")
+        dl_title.setStyleSheet("font-size: 14px; font-weight: 700;")
         lay.addWidget(dl_title)
 
         lay.addWidget(QLabel("Carpeta para descargas de Música (.m4a):"))
@@ -584,18 +610,22 @@ class SettingsDialog(QDialog):
             save_config(self.cfg)
             self.config_updated.emit()
 
-    # --- Tab 2: Cuenta (DPAPI) ---
+    # --- Tab 2: Cuentas (YouTube DPAPI + Discord Bot DPAPI) ---
 
-    def _build_account_tab(self) -> QWidget:
+    def _build_accounts_tab(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(12)
+
+        yt_hdr = QLabel("Cuenta de YouTube / Google (Cifrado Windows DPAPI)")
+        yt_hdr.setStyleSheet("font-size: 14px; font-weight: 700;")
+        lay.addWidget(yt_hdr)
 
         acc_card = QWidget()
         acc_card.setObjectName("TransparentBox")
         acc_lay = QHBoxLayout(acc_card)
-        acc_lay.setContentsMargins(2, 4, 2, 6)
+        acc_lay.setContentsMargins(2, 2, 2, 4)
         acc_lay.setSpacing(12)
 
         self.acc_avatar_lbl = QLabel()
@@ -631,16 +661,6 @@ class SettingsDialog(QDialog):
         login_row.addStretch()
         lay.addLayout(login_row)
 
-        sec_note = QLabel(
-            "Seguridad 100% local:\n"
-            "• Se abre una ventana limpia de Chrome/Edge directo en Google (nunca guarda tu contraseña).\n"
-            "• Al entrar a YouTube, captura únicamente las cookies de YouTube/YT Music y cierra la ventana temporal.\n"
-            "• Se guarda cifrado con Windows DPAPI ligado únicamente a tu usuario de Windows."
-        )
-        sec_note.setObjectName("MutedLabel")
-        sec_note.setWordWrap(True)
-        lay.addWidget(sec_note)
-
         adv_row = QHBoxLayout()
         import_file_btn = QPushButton("Importar cookies.txt")
         import_file_btn.clicked.connect(self._import_cookies_file)
@@ -649,21 +669,86 @@ class SettingsDialog(QDialog):
         paste_btn = QPushButton("Pegar cookies")
         paste_btn.clicked.connect(self._paste_cookies_dialog)
         adv_row.addWidget(paste_btn)
+
+        self.clear_btn = QPushButton("Cerrar sesión")
+        self.clear_btn.setObjectName("DangerBtn")
+        self.clear_btn.clicked.connect(self._on_clear_credentials)
+        adv_row.addWidget(self.clear_btn)
         adv_row.addStretch()
         lay.addLayout(adv_row)
+
+        sec_note = QLabel(
+            "Seguridad 100% local: solo guarda cookies de YouTube/YT Music cifradas con Windows DPAPI."
+        )
+        sec_note.setObjectName("MutedLabel")
+        sec_note.setWordWrap(True)
+        lay.addWidget(sec_note)
 
         self.session_feedback_lbl = QLabel("")
         self.session_feedback_lbl.setObjectName("MutedLabel")
         self.session_feedback_lbl.setWordWrap(True)
         lay.addWidget(self.session_feedback_lbl)
 
-        lay.addStretch()
+        lay.addWidget(_make_section_line())
 
-        self.clear_btn = QPushButton("Cerrar sesión y borrar credenciales")
-        self.clear_btn.setObjectName("DangerBtn")
-        self.clear_btn.clicked.connect(self._on_clear_credentials)
-        lay.addWidget(self.clear_btn, 0, Qt.AlignmentFlag.AlignLeft)
-        return w
+        dc_hdr = QLabel("Bot Token oficial de Discord (Cifrado Windows DPAPI)")
+        dc_hdr.setStyleSheet("font-size: 14px; font-weight: 700;")
+        lay.addWidget(dc_hdr)
+
+        self.discord_status_lbl = QLabel("")
+        self.discord_status_lbl.setObjectName("MutedLabel")
+        self.discord_status_lbl.setWordWrap(True)
+        lay.addWidget(self.discord_status_lbl)
+
+        tok_row = QHBoxLayout()
+        tok_row.setSpacing(8)
+        self.discord_token_edit = QLineEdit()
+        self.discord_token_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.discord_token_edit.setPlaceholderText("Pega aquí tu Discord Bot Token...")
+        tok_row.addWidget(self.discord_token_edit, 1)
+
+        self.discord_show_btn = QPushButton("Mostrar")
+        self.discord_show_btn.setCheckable(True)
+        self.discord_show_btn.toggled.connect(
+            lambda checked: self.discord_token_edit.setEchoMode(
+                QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
+            )
+        )
+        tok_row.addWidget(self.discord_show_btn)
+        lay.addLayout(tok_row)
+
+        act_row = QHBoxLayout()
+        act_row.setSpacing(8)
+        save_btn = QPushButton("Cifrar y guardar token")
+        save_btn.setObjectName("AccentBtn")
+        save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        save_btn.clicked.connect(self._on_save_discord_token)
+        act_row.addWidget(save_btn)
+
+        self.discord_clear_btn = QPushButton("Borrar token")
+        self.discord_clear_btn.setObjectName("DangerBtn")
+        self.discord_clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.discord_clear_btn.clicked.connect(self._on_clear_discord_token)
+        act_row.addWidget(self.discord_clear_btn)
+        act_row.addStretch()
+        lay.addLayout(act_row)
+
+        guide = QLabel(
+            "Guía rápida: Discord Developers → Bot → Reset Token · Activa Presence, Server Members y Message Content Intents · "
+            "En OAuth2 marca 'bot' + View Channels, Connect, Speak, Read Message History y Send Messages."
+        )
+        guide.setObjectName("MutedLabel")
+        guide.setWordWrap(True)
+        lay.addWidget(guide)
+
+        self.discord_feedback_lbl = QLabel("")
+        self.discord_feedback_lbl.setObjectName("MutedLabel")
+        self.discord_feedback_lbl.setWordWrap(True)
+        lay.addWidget(self.discord_feedback_lbl)
+
+        lay.addStretch()
+        self._refresh_discord_status()
+        return _scroll_wrap(w)
 
     def _refresh_session_status(self) -> None:
         pal = get_theme(
@@ -812,21 +897,16 @@ class SettingsDialog(QDialog):
         )
         self.account_changed.emit()
 
-    # --- Tab 3: Sistema ---
+    # --- Tab 0: Apariencia (Paletas 3 Colores) ---
 
-    def _build_system_tab(self) -> QWidget:
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
-
+    def _build_appearance_tab(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(8, 8, 8, 8)
-        lay.setSpacing(12)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(10)
 
         tc_hdr = QHBoxLayout()
-        tc_title = QLabel("Apariencia del sistema (Paletas de 3 colores: Base · Secundario · Terciario)")
+        tc_title = QLabel("Apariencia del sistema (3 colores: Base · Secundario · Terciario)")
         tc_title.setStyleSheet("font-size: 13.5px; font-weight: 700;")
         tc_hdr.addWidget(tc_title, 1)
         cur_spec = get_theme(
@@ -841,7 +921,7 @@ class SettingsDialog(QDialog):
         lay.addLayout(tc_hdr)
 
         tc_hint = QLabel(
-            "Elige una paleta combinada (clara u oscura) o arma tu propia combinación de Color 1 (Base), "
+            "Elige una paleta combinada (clara u oscura) o personaliza Color 1 (Base), "
             "Color 2 (Interacción) y Color 3 (Acentos y avisos)."
         )
         tc_hint.setObjectName("MutedLabel")
@@ -880,7 +960,6 @@ class SettingsDialog(QDialog):
             light_grid.addWidget(btn, r, c)
         lay.addLayout(light_grid)
 
-        # Personalización libre de 3 colores
         cust_lbl = QLabel("Personalización libre (3 Colores)")
         cust_lbl.setObjectName("SectionHeader")
         lay.addWidget(cust_lbl)
@@ -916,7 +995,20 @@ class SettingsDialog(QDialog):
         lay.addLayout(cust_row)
 
         self._refresh_theme_swatches()
-        lay.addWidget(_make_section_line())
+        lay.addStretch()
+        return _scroll_wrap(w)
+
+    # --- Tab 5: Sistema, Pruebas y Motor ---
+
+    def _build_system_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(12)
+
+        win_title = QLabel("Comportamiento en Windows")
+        win_title.setStyleSheet("font-size: 14px; font-weight: 700;")
+        lay.addWidget(win_title)
 
         self.startup_check = QCheckBox("Abrir SwiftPlay al iniciar Windows (en YouTube)")
         self.startup_check.setChecked(is_startup_enabled() or self.cfg.start_with_windows)
@@ -932,10 +1024,42 @@ class SettingsDialog(QDialog):
 
         lay.addWidget(_make_section_line())
 
+        test_title = QLabel("Instancia de prueba aislada (WatchParty / Chats)")
+        test_title.setStyleSheet("font-size: 14px; font-weight: 700;")
+        lay.addWidget(test_title)
+
+        test_desc = QLabel(
+            "Abre una segunda ventana independiente (--profile test) con su propio código WatchParty y sesión temporal "
+            "para probar salas, mensajes y transmisiones sin afectar tu perfil principal."
+        )
+        test_desc.setObjectName("MutedLabel")
+        test_desc.setWordWrap(True)
+        lay.addWidget(test_desc)
+
+        test_row = QHBoxLayout()
+        test_row.setSpacing(10)
+        self.launch_test_instance_btn = QPushButton("Abrir instancia de prueba")
+        self.launch_test_instance_btn.setObjectName("AccentBtn")
+        self.launch_test_instance_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.launch_test_instance_btn.clicked.connect(self._on_launch_test_instance)
+        test_row.addWidget(self.launch_test_instance_btn)
+
+        self.test_instance_feedback_lbl = QLabel("")
+        self.test_instance_feedback_lbl.setObjectName("MutedLabel")
+        self.test_instance_feedback_lbl.setWordWrap(True)
+        test_row.addWidget(self.test_instance_feedback_lbl, 1)
+        lay.addLayout(test_row)
+
+        lay.addWidget(_make_section_line())
+
+        mem_title = QLabel("Memoria y motor de reproducción")
+        mem_title.setStyleSheet("font-size: 14px; font-weight: 700;")
+        lay.addWidget(mem_title)
+
         ram_lay = QHBoxLayout()
-        ram_lay.setContentsMargins(0, 4, 0, 4)
+        ram_lay.setContentsMargins(0, 2, 0, 2)
         self.ram_lbl = QLabel("RAM activa: -- MB  ·  Privada: -- MB")
-        self.ram_lbl.setStyleSheet("font-size: 14px; font-weight: 600;")
+        self.ram_lbl.setStyleSheet("font-size: 13.5px; font-weight: 600;")
         ram_lay.addWidget(self.ram_lbl)
         ram_lay.addStretch()
         self.open_ram_log_btn = QPushButton("Abrir log de RAM")
@@ -975,8 +1099,35 @@ class SettingsDialog(QDialog):
         lay.addWidget(self.motor_log_lbl)
 
         lay.addStretch()
-        scroll.setWidget(w)
-        return scroll
+        return _scroll_wrap(w)
+
+    def _on_launch_test_instance(self) -> None:
+        from swiftplay.main import build_test_instance_command
+
+        target_profile = (
+            "test2"
+            if (IS_ISOLATED_PROFILE and PROFILE_NAME.lower() == "test")
+            else "test"
+        )
+        cmd = build_test_instance_command(profile_name=target_profile, initial_page="watchparty")
+        flags = 0
+        if sys.platform == "win32":
+            flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
+            )
+        try:
+            subprocess.Popen(
+                cmd,
+                cwd=str(APP_ROOT),
+                creationflags=flags,
+                close_fds=True,
+                env=os.environ.copy(),
+            )
+            self.test_instance_feedback_lbl.setText(
+                f"Instancia de prueba (--profile {target_profile}) iniciada en una ventana aparte."
+            )
+        except Exception as exc:
+            self.test_instance_feedback_lbl.setText(f"No se pudo abrir la instancia: {exc}")
 
     def _refresh_custom_color_swatches(self) -> None:
         if not hasattr(self, "custom_base_btn"):
@@ -1093,81 +1244,22 @@ class SettingsDialog(QDialog):
         # Cambio 100% instantáneo (0 ms) sin QGraphicsOpacityEffect.
         self._stop_tab_fade()
 
-    # --- Tab 4: Discord (DPAPI) ---
+    # --- Tab 3: Discord y Avisos (Overlay + Notificaciones + Sonidos + Canales) ---
 
-    def _build_discord_tab(self) -> QWidget:
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
-
+    def _build_discord_ux_tab(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(8, 8, 8, 8)
-        lay.setSpacing(10)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(12)
 
-        card = QFrame()
-        card.setObjectName("MediaCard")
-        c_lay = QVBoxLayout(card)
-        c_lay.setContentsMargins(14, 10, 14, 10)
-        c_lay.setSpacing(4)
-        title = QLabel("Bot Token oficial de Discord (Cifrado Windows DPAPI)")
-        title.setStyleSheet("font-size: 14px; font-weight: 700;")
-        c_lay.addWidget(title)
-        self.discord_status_lbl = QLabel("")
-        self.discord_status_lbl.setObjectName("MutedLabel")
-        self.discord_status_lbl.setWordWrap(True)
-        c_lay.addWidget(self.discord_status_lbl)
-        lay.addWidget(card)
-
-        tok_row = QHBoxLayout()
-        tok_row.setSpacing(8)
-        self.discord_token_edit = QLineEdit()
-        self.discord_token_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.discord_token_edit.setPlaceholderText("Pega aquí tu Discord Bot Token...")
-        tok_row.addWidget(self.discord_token_edit, 1)
-
-        self.discord_show_btn = QPushButton("Mostrar")
-        self.discord_show_btn.setCheckable(True)
-        self.discord_show_btn.toggled.connect(
-            lambda checked: self.discord_token_edit.setEchoMode(
-                QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
-            )
-        )
-        tok_row.addWidget(self.discord_show_btn)
-        lay.addLayout(tok_row)
-
-        act_row = QHBoxLayout()
-        act_row.setSpacing(8)
-        save_btn = QPushButton("Cifrar y guardar token")
-        save_btn.setObjectName("AccentBtn")
-        save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        save_btn.clicked.connect(self._on_save_discord_token)
-        act_row.addWidget(save_btn)
-
-        self.discord_clear_btn = QPushButton("Borrar token")
-        self.discord_clear_btn.setObjectName("DangerBtn")
-        self.discord_clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.discord_clear_btn.clicked.connect(self._on_clear_discord_token)
-        act_row.addWidget(self.discord_clear_btn)
-        act_row.addStretch()
-        lay.addLayout(act_row)
-
-        # Preferencias visuales y Overlay de silencio/ensordecido
-        ui_card = QFrame()
-        ui_card.setObjectName("MediaCard")
-        ui_lay = QVBoxLayout(ui_card)
-        ui_lay.setContentsMargins(14, 10, 14, 10)
-        ui_lay.setSpacing(8)
-
-        ui_title = QLabel("Interfaz y Overlay (Discord + WatchParty)")
-        ui_title.setStyleSheet("font-size: 13px; font-weight: 700;")
-        ui_lay.addWidget(ui_title)
+        ui_title = QLabel("Interfaz y Overlay flotante (Discord + WatchParty)")
+        ui_title.setStyleSheet("font-size: 14px; font-weight: 700;")
+        lay.addWidget(ui_title)
 
         self.discord_show_locked_check = QCheckBox("Mostrar canales de voz sin permiso")
         self.discord_show_locked_check.setChecked(self.cfg.discord_show_locked_channels)
         self.discord_show_locked_check.toggled.connect(self._on_show_locked_channels_toggled)
-        ui_lay.addWidget(self.discord_show_locked_check)
+        lay.addWidget(self.discord_show_locked_check)
 
         ov_row = QHBoxLayout()
         ov_row.setSpacing(10)
@@ -1183,7 +1275,7 @@ class SettingsDialog(QDialog):
             self._on_discord_overlay_mode_changed
         )
         ov_row.addWidget(self.discord_overlay_mode_combo, 1)
-        ui_lay.addLayout(ov_row)
+        lay.addLayout(ov_row)
 
         op_row = QHBoxLayout()
         op_row.setSpacing(10)
@@ -1208,7 +1300,7 @@ class SettingsDialog(QDialog):
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         )
         op_row.addWidget(self.discord_overlay_opacity_lbl)
-        ui_lay.addLayout(op_row)
+        lay.addLayout(op_row)
 
         pos_row = QHBoxLayout()
         pos_row.setSpacing(8)
@@ -1234,14 +1326,20 @@ class SettingsDialog(QDialog):
         self.discord_overlay_reset_pos_btn.setToolTip("Volver a la esquina superior izquierda por defecto")
         self.discord_overlay_reset_pos_btn.clicked.connect(self._on_discord_overlay_reset_pos_clicked)
         pos_row.addWidget(self.discord_overlay_reset_pos_btn)
-        ui_lay.addLayout(pos_row)
+        lay.addLayout(pos_row)
+
+        lay.addWidget(_make_section_line())
+
+        notif_title = QLabel("Notificaciones y Sonidos")
+        notif_title.setStyleSheet("font-size: 14px; font-weight: 700;")
+        lay.addWidget(notif_title)
 
         self.discord_notify_chat_check = QCheckBox(
             "Mostrar notificaciones estilo Discord y avisos para DMs y canales con campana"
         )
         self.discord_notify_chat_check.setChecked(self.cfg.discord_notify_chat_enabled)
         self.discord_notify_chat_check.toggled.connect(self._on_notify_chat_toggled)
-        ui_lay.addWidget(self.discord_notify_chat_check)
+        lay.addWidget(self.discord_notify_chat_check)
 
         color_row = QHBoxLayout()
         color_row.setSpacing(8)
@@ -1274,7 +1372,7 @@ class SettingsDialog(QDialog):
         self.discord_notify_preview_btn.setToolTip("Mostrar una notificación de prueba abajo a la derecha")
         self.discord_notify_preview_btn.clicked.connect(self.discord_notify_preview_requested.emit)
         color_row.addWidget(self.discord_notify_preview_btn)
-        ui_lay.addLayout(color_row)
+        lay.addLayout(color_row)
 
         notify_row = QHBoxLayout()
         notify_row.setSpacing(8)
@@ -1288,15 +1386,7 @@ class SettingsDialog(QDialog):
         self.discord_mute_all_ch_btn.setEnabled(bool(self.cfg.discord_notify_channels))
         self.discord_mute_all_ch_btn.clicked.connect(self._on_clear_notify_channels)
         notify_row.addWidget(self.discord_mute_all_ch_btn)
-        ui_lay.addLayout(notify_row)
-        lay.addWidget(ui_card)
-
-        # Lista cerrada / colapsable de sonidos personalizables de Discord
-        sounds_card = QFrame()
-        sounds_card.setObjectName("MediaCard")
-        sc_lay = QVBoxLayout(sounds_card)
-        sc_lay.setContentsMargins(14, 10, 14, 10)
-        sc_lay.setSpacing(8)
+        lay.addLayout(notify_row)
 
         self._discord_sounds_expanded = False
         self.discord_sounds_toggle_btn = QPushButton()
@@ -1306,12 +1396,12 @@ class SettingsDialog(QDialog):
             "Expandir o contraer el volumen individual de cada sonido de Discord"
         )
         self.discord_sounds_toggle_btn.clicked.connect(self._toggle_discord_sounds_section)
-        sc_lay.addWidget(self.discord_sounds_toggle_btn)
+        lay.addWidget(self.discord_sounds_toggle_btn)
 
         self.discord_sounds_body = QWidget()
         self.discord_sounds_body.setVisible(False)
         sb_lay = QVBoxLayout(self.discord_sounds_body)
-        sb_lay.setContentsMargins(4, 2, 4, 2)
+        sb_lay.setContentsMargins(6, 2, 6, 4)
         sb_lay.setSpacing(7)
 
         self.discord_sounds_enabled_check = QCheckBox(
@@ -1346,6 +1436,12 @@ class SettingsDialog(QDialog):
         self.discord_sound_sliders: dict[str, QSlider] = {}
         self.discord_sound_val_lbls: dict[str, QLabel] = {}
         self.discord_sound_test_btns: dict[str, QPushButton] = {}
+        _init_pal = get_theme(
+            self.cfg.theme,
+            custom_base=self.cfg.custom_theme_base,
+            custom_secondary=self.cfg.custom_theme_secondary,
+            custom_tertiary=self.cfg.custom_theme_tertiary,
+        )
         for ev_id, ev_label, ev_def in SOUND_EVENTS:
             vol_val = int(self.cfg.discord_sound_volumes.get(ev_id, ev_def))
             ev_row = QHBoxLayout()
@@ -1373,12 +1469,6 @@ class SettingsDialog(QDialog):
             test_btn = QPushButton()
             test_btn.setObjectName("IconBtn")
             test_btn.setFixedSize(26, 26)
-            _init_pal = get_theme(
-                self.cfg.theme,
-                custom_base=self.cfg.custom_theme_base,
-                custom_secondary=self.cfg.custom_theme_secondary,
-                custom_tertiary=self.cfg.custom_theme_tertiary,
-            )
             test_btn.setIcon(render_icon("play", _init_pal.text, 11))
             test_btn.setToolTip(f"Probar sonido: {ev_label}")
             test_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1399,28 +1489,22 @@ class SettingsDialog(QDialog):
         reset_row.addWidget(self.discord_sounds_reset_btn)
         sb_lay.addLayout(reset_row)
 
-        sc_lay.addWidget(self.discord_sounds_body)
+        lay.addWidget(self.discord_sounds_body)
         self._refresh_sounds_toggle_header()
-        lay.addWidget(sounds_card)
 
-        # Canales ocultos permanentemente (voz y texto)
-        hidden_card = QFrame()
-        hidden_card.setObjectName("MediaCard")
-        hc_lay = QVBoxLayout(hidden_card)
-        hc_lay.setContentsMargins(14, 10, 14, 10)
-        hc_lay.setSpacing(8)
+        lay.addWidget(_make_section_line())
 
         hc_hdr = QHBoxLayout()
         hc_hdr.setSpacing(8)
         hc_title = QLabel("Canales ocultos de Discord (voz y texto)")
-        hc_title.setStyleSheet("font-size: 13px; font-weight: 700;")
+        hc_title.setStyleSheet("font-size: 13.5px; font-weight: 700;")
         hc_hdr.addWidget(hc_title, 1)
 
         self.discord_unhide_all_btn = QPushButton("Mostrar todos")
         self.discord_unhide_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.discord_unhide_all_btn.clicked.connect(self._on_unhide_all_channels)
         hc_hdr.addWidget(self.discord_unhide_all_btn)
-        hc_lay.addLayout(hc_hdr)
+        lay.addLayout(hc_hdr)
 
         hc_desc = QLabel(
             "Los canales ocultos no se mostrarán hasta que los reactives aquí. "
@@ -1428,7 +1512,7 @@ class SettingsDialog(QDialog):
         )
         hc_desc.setObjectName("MutedLabel")
         hc_desc.setWordWrap(True)
-        hc_lay.addWidget(hc_desc)
+        lay.addWidget(hc_desc)
 
         add_hide_row = QHBoxLayout()
         add_hide_row.setSpacing(8)
@@ -1440,41 +1524,34 @@ class SettingsDialog(QDialog):
         self.discord_hide_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.discord_hide_btn.clicked.connect(self._on_hide_channel_from_combo)
         add_hide_row.addWidget(self.discord_hide_btn)
-        hc_lay.addLayout(add_hide_row)
+        lay.addLayout(add_hide_row)
 
         hidden_box = QWidget()
         self.discord_hidden_list_lay = QVBoxLayout(hidden_box)
         self.discord_hidden_list_lay.setContentsMargins(0, 2, 0, 0)
         self.discord_hidden_list_lay.setSpacing(5)
-        hc_lay.addWidget(hidden_box)
+        lay.addWidget(hidden_box)
 
-        lay.addWidget(hidden_card)
-
-        # Destinos automáticos para enlaces de pantalla compartida (#canales y @DMs)
-        auto_share_card = QFrame()
-        auto_share_card.setObjectName("MediaCard")
-        ac_lay = QVBoxLayout(auto_share_card)
-        ac_lay.setContentsMargins(14, 10, 14, 10)
-        ac_lay.setSpacing(8)
+        lay.addWidget(_make_section_line())
 
         ac_hdr = QHBoxLayout()
         ac_hdr.setSpacing(8)
         ac_title = QLabel("Destinos automáticos de transmisión (pantalla compartida)")
-        ac_title.setStyleSheet("font-size: 13px; font-weight: 700;")
+        ac_title.setStyleSheet("font-size: 13.5px; font-weight: 700;")
         ac_hdr.addWidget(ac_title, 1)
 
         self.discord_clear_auto_share_btn = QPushButton("Quitar todos")
         self.discord_clear_auto_share_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.discord_clear_auto_share_btn.clicked.connect(self._on_clear_auto_share_targets)
         ac_hdr.addWidget(self.discord_clear_auto_share_btn)
-        ac_lay.addLayout(ac_hdr)
+        lay.addLayout(ac_hdr)
 
         ac_desc = QLabel(
-            "Mientras tengas canales #texto o @DMs aquí, SwiftPlay enviará el enlace siempre al iniciar una transmisión (por diálogo o atajo), sin importar si marcas la casilla en Discord."
+            "Mientras tengas canales #texto o @DMs aquí, SwiftPlay enviará el enlace siempre al iniciar una transmisión (por diálogo o atajo)."
         )
         ac_desc.setObjectName("MutedLabel")
         ac_desc.setWordWrap(True)
-        ac_lay.addWidget(ac_desc)
+        lay.addWidget(ac_desc)
 
         add_share_row = QHBoxLayout()
         add_share_row.setSpacing(8)
@@ -1488,69 +1565,47 @@ class SettingsDialog(QDialog):
         self.discord_add_auto_share_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.discord_add_auto_share_btn.clicked.connect(self._on_add_auto_share_target)
         add_share_row.addWidget(self.discord_add_auto_share_btn)
-        ac_lay.addLayout(add_share_row)
+        lay.addLayout(add_share_row)
 
         auto_share_box = QWidget()
         self.discord_auto_share_list_lay = QVBoxLayout(auto_share_box)
         self.discord_auto_share_list_lay.setContentsMargins(0, 2, 0, 0)
         self.discord_auto_share_list_lay.setSpacing(5)
-        ac_lay.addWidget(auto_share_box)
+        lay.addWidget(auto_share_box)
 
-        lay.addWidget(auto_share_card)
         self._refresh_auto_share_ui()
         self._refresh_hidden_channels_ui()
-
-        guide = QLabel(
-            "Guía rápida:\n"
-            "• Ve a https://discord.com/developers/applications → Bot → Reset Token.\n"
-            "• Activa Presence, Server Members y Message Content Intents si quieres ver miembros y leer todo el chat.\n"
-            "• En OAuth2 → URL Generator marca 'bot' + View Channels, Connect, Speak, Read Message History y Send Messages."
-        )
-        guide.setObjectName("MutedLabel")
-        guide.setWordWrap(True)
-        lay.addWidget(guide)
-
-        self.discord_feedback_lbl = QLabel("")
-        self.discord_feedback_lbl.setObjectName("MutedLabel")
-        self.discord_feedback_lbl.setWordWrap(True)
-        lay.addWidget(self.discord_feedback_lbl)
-
         lay.addStretch()
-        self._refresh_discord_status()
-        scroll.setWidget(w)
-        return scroll
+        return _scroll_wrap(w)
 
-    # --- Tab 5: Atajos Discord ---
+    # --- Tab 4: Atajos globales ---
 
     def _build_discord_shortcuts_tab(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(12)
 
-        card = QFrame()
-        card.setObjectName("MediaCard")
-        c_lay = QVBoxLayout(card)
-        c_lay.setContentsMargins(14, 12, 14, 12)
-        c_lay.setSpacing(6)
         title = QLabel("Atajos globales de Discord (funcionan en cualquier ventana o juego)")
         title.setStyleSheet("font-size: 14px; font-weight: 700;")
-        c_lay.addWidget(title)
+        lay.addWidget(title)
+
         desc = QLabel(
             "Haz clic en un campo y pulsa la combinación deseada (ej. Ctrl+Shift+M, Alt+M o F9). "
             "La opción prioritaria intercepta el atajo a nivel de teclado en Windows para no fallar al cambiar de pestaña o ventana."
         )
         desc.setObjectName("MutedLabel")
         desc.setWordWrap(True)
-        c_lay.addWidget(desc)
+        lay.addWidget(desc)
 
         self.hotkey_mute_prio_check = QCheckBox(
             "Prioridad máxima global para silenciar micrófono (siempre activo sobre otras apps y pestañas)"
         )
         self.hotkey_mute_prio_check.setChecked(self.cfg.discord_hotkey_mute_priority)
         self.hotkey_mute_prio_check.toggled.connect(self._on_mute_priority_toggled)
-        c_lay.addWidget(self.hotkey_mute_prio_check)
-        lay.addWidget(card)
+        lay.addWidget(self.hotkey_mute_prio_check)
+
+        lay.addWidget(_make_section_line())
 
         self._hk_edits: dict[str, _HotkeyCaptureEdit] = {}
         self._hk_status_labels: dict[str, QLabel] = {}
@@ -1562,10 +1617,8 @@ class SettingsDialog(QDialog):
             ("share_start", "Compartir pantalla (última config)", "discord_hotkey_share_start"),
             ("share_stop", "Cortar transmisión de pantalla", "discord_hotkey_share_stop"),
         )
-        form_card = QFrame()
-        form_card.setObjectName("MediaCard")
-        form_lay = QVBoxLayout(form_card)
-        form_lay.setContentsMargins(14, 12, 14, 12)
+        form_lay = QVBoxLayout()
+        form_lay.setContentsMargins(0, 2, 0, 2)
         form_lay.setSpacing(10)
 
         for key, label_txt, attr in rows_spec:
@@ -1596,7 +1649,7 @@ class SettingsDialog(QDialog):
             self._hk_status_labels[key] = st_lbl
             form_lay.addLayout(row)
 
-        lay.addWidget(form_card)
+        lay.addLayout(form_lay)
 
         bottom_row = QHBoxLayout()
         reset_btn = QPushButton("Restablecer predeterminados")
@@ -1611,7 +1664,7 @@ class SettingsDialog(QDialog):
         self.hotkey_feedback_lbl.setWordWrap(True)
         lay.addWidget(self.hotkey_feedback_lbl)
         lay.addStretch()
-        return w
+        return _scroll_wrap(w)
 
     def _on_mute_priority_toggled(self, checked: bool) -> None:
         self.cfg.discord_hotkey_mute_priority = bool(checked)
@@ -1634,8 +1687,14 @@ class SettingsDialog(QDialog):
         self.discord_hotkeys_changed.emit()
 
     def _on_hotkey_invalid(self, msg: str) -> None:
+        pal = get_theme(
+            self.cfg.theme,
+            custom_base=self.cfg.custom_theme_base,
+            custom_secondary=self.cfg.custom_theme_secondary,
+            custom_tertiary=self.cfg.custom_theme_tertiary,
+        )
         self.hotkey_feedback_lbl.setText(msg)
-        self.hotkey_feedback_lbl.setStyleSheet("color: #FBBF24;")
+        self.hotkey_feedback_lbl.setStyleSheet(f"color: {pal.tertiary};")
 
     def _on_reset_hotkeys(self) -> None:
         defaults = {

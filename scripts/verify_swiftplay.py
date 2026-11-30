@@ -2351,6 +2351,24 @@ def test_gui_and_libmpv_smoke(
                 win._switch_page(win.PAGE_WATCHPARTY_CHAT)
                 app.processEvents()
                 assert chat_pnl.is_viewing_chat("FINZ-1111")
+                chat_pnl.scroll_to_bottom_now()
+                app.processEvents()
+                _chat_sb = chat_pnl.chat_scroll.verticalScrollBar()
+                assert _chat_sb is not None and _chat_sb.value() == _chat_sb.maximum(), (
+                    "Al entrar a Chats el scroll debe quedar siempre abajo en el último mensaje"
+                )
+                # DM entrante sin id debe generar id determinístico y sincronizarse sin duplicar
+                win._on_watchparty_dm_received(
+                    {
+                        "id": "",
+                        "from_code": "FINZ-1111",
+                        "from_name": "Finz",
+                        "text": "Mensaje sin id",
+                        "ts": 1700000010.0,
+                    }
+                )
+                app.processEvents()
+                assert chat_pnl.sync_missing_messages("FINZ-1111", win.db.list_watchparty_dm_messages("FINZ-1111")) == 0
 
                 # Banner de advertencia cuando el Worker remoto está desactualizado
                 chat_pnl.set_connection_state("connected", "", server_supports_dm=False)
@@ -2384,11 +2402,16 @@ def test_gui_and_libmpv_smoke(
                     assert [m["content"] for m in hist_dm] == [
                         "Pon el torneo en Twitch!",
                         "Mensaje en segundo plano",
+                        "Mensaje sin id",
                         "Voy abriendo el directo",
                     ]
 
                     # Adjunto de archivo en UI + botón Reiniciar debajo de Ajustes + notificación con color de tema
-                    from swiftplay.main import build_restart_command, build_updater_restart_command
+                    from swiftplay.main import (
+                        build_restart_command,
+                        build_test_instance_command,
+                        build_updater_restart_command,
+                    )
 
                     nav_lay = win.nav_chats.parentWidget().layout()
                     assert nav_lay.indexOf(win.restart_btn) > nav_lay.indexOf(win.settings_btn)
@@ -2400,6 +2423,8 @@ def test_gui_and_libmpv_smoke(
                     assert (uflags & 0x00000010) != 0
                     pcmd, _pflags = build_updater_restart_command(["--profile", "demo", "--quit"])
                     assert "launch_swiftplay.pyw" in pcmd[1] and "--profile" in pcmd and "--quit" not in pcmd
+                    tcmd = build_test_instance_command("test", "watchparty")
+                    assert "launch_swiftplay.pyw" in tcmd[1] and "--profile" in tcmd and "test" in tcmd and "watchparty" in tcmd
 
                     win.discord_notif_toast.show_notification(
                         "Finz",
@@ -2810,9 +2835,13 @@ def test_gui_and_libmpv_smoke(
                         self.http_header_fields: list[str] = []
                         self.pause = False
                         self.loaded: list[tuple[str, str]] = []
+                        self.seeks: list[tuple[float, str]] = []
 
                     def loadfile(self, url: str, mode: str) -> None:
                         self.loaded.append((url, mode))
+
+                    def seek(self, pos: float, mode: str) -> None:
+                        self.seeks.append((float(pos), str(mode)))
 
                     def property_observer(self, _name: str):
                         return lambda fn: fn
@@ -2847,10 +2876,18 @@ def test_gui_and_libmpv_smoke(
                     assert h_vod["cache"] == "yes" and float(h_vod["cache-secs"]) >= 15.0
                     assert h_vod["cache-pause-initial"] == "no"
                     assert h_vod["demuxer-max-bytes"] == "32MiB" and h_vod["demuxer-max-back-bytes"] == "16MiB"
-                    assert h_vod["hr-seek"] == "yes" and h_vod.pause is True
+                    assert h_vod["hr-seek"] == "always" and h_vod.pause is True
+                    assert float(h_vod["hr-seek-demuxer-offset"]) >= 1.5
+                    assert h_vod["audio-stream-silence"] == "yes"
+                    mp_vod.seek(42.0)
+                    mp_vod.seek_relative(-10.0)
+                    assert h_vod.seeks == [(42.0, "absolute+exact"), (-10.0, "relative+exact")], (
+                        f"Seeks deben usar exactitud sin silenciar audio: {h_vod.seeks}"
+                    )
                     mp_vod.play_stream("http://127.0.0.1/ss.mp4", is_live=True, low_latency=True)
                     h_ll = fake_handles[-1]
                     assert h_ll["cache"] == "yes" and h_ll["hwdec"] == "auto-safe"
+                    assert h_ll["audio-stream-silence"] == "no"
 
                     # Overlay flotante debe ignorar re-renders idénticos (_last_render_key)
                     win.discord_overlay.update_state(
@@ -2954,6 +2991,57 @@ def test_gui_and_libmpv_smoke(
                     finally:
                         win.video_player.toggle_pause = orig_vp_toggle  # type: ignore[method-assign]
                         win.video_player.__class__.has_active_stream = orig_has_stream  # type: ignore[assignment]
+
+                    # 2b) Pausa remota reciente (_wp_suppress_until activo) NO debe bloquear reanudación del usuario
+                    #     y recibir resume remoto debe despausar aunque _video_paused y player.is_paused diverjan
+                    sync_calls_wp.clear()
+                    win.video_player.__class__.has_active_stream = property(lambda _s: True)  # type: ignore[assignment]
+                    orig_vp_toggle2 = win.video_player.toggle_pause
+                    orig_vp_set_pause2 = win.video_player.set_pause
+                    orig_is_paused_prop = getattr(_MPTest, "is_paused", None)
+                    remote_pause_calls: list[bool] = []
+                    win.video_player.toggle_pause = lambda: win._on_video_paused_changed(False)  # type: ignore[method-assign]
+                    win.video_player.set_pause = lambda p: remote_pause_calls.append(bool(p))  # type: ignore[method-assign]
+                    _MPTest.is_paused = property(lambda _s: True)  # type: ignore[assignment]
+                    try:
+                        win._video_pos = 21.0
+                        win._video_paused = True
+                        win._wp_suppress_until["video"] = time.monotonic() + 3.0
+                        win.toggle_deck_play_pause("video")
+                        assert any(a == "resume" for _h, _d, a in sync_calls_wp), (
+                            f"Reanudación explícita tras pausa remota no debe suprimirse: {sync_calls_wp}"
+                        )
+
+                        # Ahora simulamos a la persona 1 cuyo _video_paused ya decía False por deriva,
+                        # pero su reproductor real seguía pausado (player.is_paused == True)
+                        win._video_paused = False
+                        win._on_watchparty_state_received(
+                            {
+                                "host_code": "FINZ-1111",
+                                "host_name": "Finz",
+                                "deck": "video",
+                                "reason": "sync",
+                                "action": "resume",
+                                "updated_by": "FINZ-1111",
+                                "state": {
+                                    "video_id": "v_dup",
+                                    "title": "Dup Test",
+                                    "kind": "video",
+                                    "paused": False,
+                                    "pos": 21.5,
+                                },
+                            }
+                        )
+                        assert False in remote_pause_calls, (
+                            f"Resume remoto debe quitar pausa real del player aunque hubiera deriva: {remote_pause_calls}"
+                        )
+                    finally:
+                        win.video_player.toggle_pause = orig_vp_toggle2  # type: ignore[method-assign]
+                        win.video_player.set_pause = orig_vp_set_pause2  # type: ignore[method-assign]
+                        if orig_is_paused_prop is not None:
+                            _MPTest.is_paused = orig_is_paused_prop  # type: ignore[assignment]
+                        win.video_player.__class__.has_active_stream = orig_has_stream  # type: ignore[assignment]
+                        win._wp_suppress_until["video"] = 0.0
 
                     # 3) Presencia con deriva moderada (2.5s) no hace seek destructivo; seek explícito sí lo hace
                     win.video_player.__class__.has_active_stream = property(lambda _s: True)  # type: ignore[assignment]
@@ -3440,6 +3528,16 @@ def test_gui_and_libmpv_smoke(
             from swiftplay.sound_effects import SOUND_EVENTS
 
             sd_check = SettingsDialog(win.cfg, win.yt, parent=win)
+            assert sd_check.tabs.count() == 6
+            assert [sd_check.tabs.tabText(i) for i in range(6)] == [
+                "Apariencia",
+                "Reproducción",
+                "Cuentas",
+                "Discord y Avisos",
+                "Atajos",
+                "Sistema",
+            ]
+            assert hasattr(sd_check, "launch_test_instance_btn")
             sd_check.theme_changed.connect(
                 lambda key, d=sd_check: (win.apply_theme(key), d.on_theme_applied(key))
             )
