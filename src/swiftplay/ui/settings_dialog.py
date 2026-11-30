@@ -266,7 +266,7 @@ class _HotkeyCaptureEdit(QLineEdit):
 
 
 class _ThemeSwatchButton(QPushButton):
-    """Botón visual de 3 colores (Base · Secundario · Terciario) para seleccionar la paleta."""
+    """Botón visual de 2 colores (Primario · Secundario) para seleccionar la paleta."""
 
     def __init__(self, spec: ThemePalette, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -277,7 +277,7 @@ class _ThemeSwatchButton(QPushButton):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         mode_tag = "Clara" if spec.is_light else "Oscura"
         self.setToolTip(
-            f"{spec.name} ({mode_tag}) · Base {spec.base} · Sec {spec.accent} · Ter {spec.tertiary}"
+            f"{spec.name} ({mode_tag}) · Primario {spec.base} · Secundario {spec.accent}"
         )
 
     def set_selected(self, selected: bool) -> None:
@@ -313,12 +313,12 @@ class _ThemeSwatchButton(QPushButton):
         p.setPen(QPen(border_col, 2.0 if self._selected else 1.2))
         p.drawRoundedRect(rect, 10.0, 10.0)
 
-        # Barra de 4 bloques: Color 1 Base | Superficie | Color 2 Secundario | Color 3 Terciario
+        # Barra de 3 bloques: Color 1 Primario | Superficie | Color 2 Secundario
         bar_x = 9.0
         bar_y = 9.0
         bar_w = w - (34.0 if self._selected else 18.0)
         bar_h = 14.0
-        shades = (self.spec.base, self.spec.surface2, self.spec.accent, self.spec.tertiary)
+        shades = (self.spec.base, self.spec.surface2, self.spec.accent)
         seg_w = bar_w / float(len(shades))
         clip = QPainterPath()
         clip.addRoundedRect(QRectF(bar_x, bar_y, bar_w, bar_h), 4.5, 4.5)
@@ -906,7 +906,7 @@ class SettingsDialog(QDialog):
         lay.setSpacing(10)
 
         tc_hdr = QHBoxLayout()
-        tc_title = QLabel("Apariencia del sistema (3 colores: Base · Secundario · Terciario)")
+        tc_title = QLabel("Apariencia del sistema (2 colores: Primario · Secundario)")
         tc_title.setStyleSheet("font-size: 13.5px; font-weight: 700;")
         tc_hdr.addWidget(tc_title, 1)
         cur_spec = get_theme(
@@ -921,8 +921,8 @@ class SettingsDialog(QDialog):
         lay.addLayout(tc_hdr)
 
         tc_hint = QLabel(
-            "Elige una paleta combinada (clara u oscura) o personaliza Color 1 (Base), "
-            "Color 2 (Interacción) y Color 3 (Acentos y avisos)."
+            "Elige una paleta combinada (clara u oscura) o personaliza Color 1 (Primario / fondo) "
+            "y Color 2 (Secundario / botones, logo y avisos)."
         )
         tc_hint.setObjectName("MutedLabel")
         tc_hint.setWordWrap(True)
@@ -960,19 +960,17 @@ class SettingsDialog(QDialog):
             light_grid.addWidget(btn, r, c)
         lay.addLayout(light_grid)
 
-        cust_lbl = QLabel("Personalización libre (3 Colores)")
+        cust_lbl = QLabel("Personalización libre (2 Colores)")
         cust_lbl.setObjectName("SectionHeader")
         lay.addWidget(cust_lbl)
 
         cust_row = QHBoxLayout()
         cust_row.setSpacing(8)
-        self.custom_base_btn = QPushButton("1. Base (Fondo)")
-        self.custom_secondary_btn = QPushButton("2. Secundario (Botones)")
-        self.custom_tertiary_btn = QPushButton("3. Terciario (Acentos)")
+        self.custom_base_btn = QPushButton("1. Primario (Fondo)")
+        self.custom_secondary_btn = QPushButton("2. Secundario (Acentos y Logo)")
         for btn, attr, title in (
-            (self.custom_base_btn, "custom_theme_base", "Elige Color 1: Base / Fondo general"),
-            (self.custom_secondary_btn, "custom_theme_secondary", "Elige Color 2: Secundario / Botones"),
-            (self.custom_tertiary_btn, "custom_theme_tertiary", "Elige Color 3: Terciario / Avisos y etiquetas"),
+            (self.custom_base_btn, "custom_theme_base", "Elige Color 1: Primario / Fondo general"),
+            (self.custom_secondary_btn, "custom_theme_secondary", "Elige Color 2: Secundario / Acentos y Logo"),
         ):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setMinimumHeight(32)
@@ -1134,9 +1132,8 @@ class SettingsDialog(QDialog):
             return
         cur_is_custom = self.cfg.theme == "custom"
         for btn, attr, label in (
-            (self.custom_base_btn, "custom_theme_base", "1. Base"),
+            (self.custom_base_btn, "custom_theme_base", "1. Prim."),
             (self.custom_secondary_btn, "custom_theme_secondary", "2. Sec."),
-            (self.custom_tertiary_btn, "custom_theme_tertiary", "3. Terc."),
         ):
             hx = normalize_hex_color(getattr(self.cfg, attr, "#111318"))
             c = QColor(hx)
@@ -1162,13 +1159,16 @@ class SettingsDialog(QDialog):
             self._picking_color = False
         if not chosen.isValid():
             return
-        setattr(self.cfg, attr, chosen.name().upper())
+        chosen_hex = chosen.name().upper()
+        setattr(self.cfg, attr, chosen_hex)
+        if attr == "custom_theme_secondary":
+            self.cfg.custom_theme_tertiary = chosen_hex
         self._on_theme_selected("custom")
 
     def _reset_custom_theme_colors(self) -> None:
         self.cfg.custom_theme_base = "#111318"
         self.cfg.custom_theme_secondary = "#6366F1"
-        self.cfg.custom_theme_tertiary = "#F59E0B"
+        self.cfg.custom_theme_tertiary = "#6366F1"
         self._on_theme_selected("custom")
 
     def _refresh_theme_swatches(self) -> None:
@@ -1357,10 +1357,10 @@ class SettingsDialog(QDialog):
             self.discord_notify_color_btns[ckey] = sw
             color_row.addWidget(sw)
 
-        self.discord_notify_theme_btn = QPushButton("Color 3 paleta")
+        self.discord_notify_theme_btn = QPushButton("Color 2 paleta")
         self.discord_notify_theme_btn.setObjectName("PillBtn")
         self.discord_notify_theme_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.discord_notify_theme_btn.setToolTip("Usar automáticamente el Color 3 (Terciario) de tu paleta activa")
+        self.discord_notify_theme_btn.setToolTip("Usar automáticamente el Color 2 (Secundario) de tu paleta activa")
         self.discord_notify_theme_btn.clicked.connect(lambda: self._on_notify_color_selected("theme"))
         color_row.addWidget(self.discord_notify_theme_btn)
         self._refresh_notify_color_swatches()

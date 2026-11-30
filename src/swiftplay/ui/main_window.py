@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections import deque
+import os
 import random
+import threading
 import time
 from pathlib import Path
 from typing import Callable, Literal
@@ -75,13 +77,12 @@ from swiftplay.models import (
 )
 from swiftplay.paths import (
     APP_NAME,
-    ICON_ICO_PATH,
-    ICON_PNG_PATH,
     IS_ISOLATED_PROFILE,
     PROFILE_NAME,
     RAM_LOG_PATH,
     RESTART_EXIT_CODE,
     SESSION_STATE_PATH,
+    USER_DATA_DIR,
 )
 from swiftplay.player import MediaPlayer
 from swiftplay.ram_logger import RamLogger
@@ -102,6 +103,12 @@ from swiftplay.twitch_service import TwitchService, format_viewers
 from swiftplay.ui.discord_notification import DiscordMessageToast
 from swiftplay.ui.discord_overlay import DiscordStatusOverlay
 from swiftplay.ui.discord_panel import DiscordVoicePanel
+from swiftplay.ui.brand_logo import (
+    BrandBannerWidget,
+    render_brand_icon,
+    theme_icon_signature,
+    write_theme_ico_pair,
+)
 from swiftplay.ui.icons import render_icon
 from swiftplay.ui.mini_bar import MiniBarWindow
 from swiftplay.ui.music_player_panel import MusicNowPlayingPanel
@@ -145,7 +152,9 @@ from swiftplay.windows_os import (
     clear_window_taskbar_properties,
     flash_window_taskbar,
     get_process_memory_mb,
+    hide_window_titlebar_chrome,
     is_win32_disabled_parent_click,
+    sync_windows_theme_icons,
     trim_process_memory,
 )
 from swiftplay.youtube_service import QUALITY_HEIGHT_MAP, YouTubeService
@@ -384,6 +393,12 @@ class MainWindow(QMainWindow):
         self._account_avatar_url = ""
         self._bb_thumb_url = ""
         self._cleaned_up = False
+        self._last_os_icon_sig: str = ""
+        self._pending_os_icon_palette: ThemePalette | None = None
+        self._os_icon_sync_timer = QTimer(self)
+        self._os_icon_sync_timer.setSingleShot(True)
+        self._os_icon_sync_timer.setInterval(350)
+        self._os_icon_sync_timer.timeout.connect(self._flush_os_icon_sync)
 
         self._video_viewport_timer = QTimer(self)
         self._video_viewport_timer.setSingleShot(True)
@@ -493,8 +508,6 @@ class MainWindow(QMainWindow):
         )
         self.resize(1160, 750)
         self.setMinimumSize(860, 560)
-        if ICON_ICO_PATH.exists():
-            self.setWindowIcon(QIcon(str(ICON_ICO_PATH)))
 
         self._build_ui()
 
@@ -597,7 +610,10 @@ class MainWindow(QMainWindow):
 
         self.thumb_cache.ready.connect(self._on_account_avatar_ready)
         self.apply_theme(self.cfg.theme)
-        apply_window_taskbar_properties(int(self.winId()))
+        self._flush_os_icon_sync()
+        if os.environ.get("SWIFTPLAY_DISABLE_OS_ICON_SYNC") == "1":
+            apply_window_taskbar_properties(int(self.winId()))
+        hide_window_titlebar_chrome(int(self.winId()), self.palette.base)
         self._refresh_badges()
         self._restore_last_session()
         start_page = (
@@ -669,27 +685,17 @@ class MainWindow(QMainWindow):
         sb_lay.setContentsMargins(10, 12, 10, 10)
         sb_lay.setSpacing(6)
 
-        brand_row = QHBoxLayout()
-        brand_row.setContentsMargins(2, 0, 2, 2)
-        brand_row.setSpacing(9)
-        logo_lbl = QLabel()
-        logo_lbl.setFixedSize(26, 26)
-        if ICON_PNG_PATH.exists():
-            pm = QPixmap(str(ICON_PNG_PATH)).scaled(
-                26, 26, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
-            )
-            logo_lbl.setPixmap(pm)
-        brand_row.addWidget(logo_lbl)
-        brand_lbl = QLabel("SwiftPlay")
-        brand_lbl.setObjectName("BrandTitle")
-        brand_row.addWidget(brand_lbl)
+        self.brand_banner = BrandBannerWidget(self.palette, self)
+        self.brand_banner.clicked.connect(
+            lambda: self._switch_page(self.PAGE_VIDEO_SEARCH)
+        )
+        sb_lay.addWidget(self.brand_banner)
         if IS_ISOLATED_PROFILE:
-            profile_tag = QLabel(PROFILE_NAME.upper())
+            profile_tag = QLabel(f"PERFIL: {PROFILE_NAME.upper()}")
             profile_tag.setObjectName("DeckTag")
+            profile_tag.setAlignment(Qt.AlignmentFlag.AlignCenter)
             profile_tag.setToolTip(f"Perfil aislado: {PROFILE_NAME}")
-            brand_row.addWidget(profile_tag)
-        brand_row.addStretch()
-        sb_lay.addLayout(brand_row)
+            sb_lay.addWidget(profile_tag)
 
         self.sidebar_scroll = QScrollArea()
         self.sidebar_scroll.setObjectName("SidebarScroll")
@@ -2071,8 +2077,7 @@ class MainWindow(QMainWindow):
 
     def _setup_tray(self) -> None:
         self.tray_icon = QSystemTrayIcon(self)
-        if ICON_ICO_PATH.exists():
-            self.tray_icon.setIcon(QIcon(str(ICON_ICO_PATH)))
+        self.tray_icon.setIcon(render_brand_icon(self.palette, circular_bg=False))
         self.tray_icon.setToolTip(
             f"{APP_NAME} ({PROFILE_NAME})" if IS_ISOLATED_PROFILE else APP_NAME
         )
@@ -2419,7 +2424,8 @@ class MainWindow(QMainWindow):
                 self.screen_fs_overlay.hide_immediately()
                 self.sidebar.setVisible(not self._sidebar_hidden)
                 self.top_bar.setVisible(
-                    self.stack.currentIndex() not in (self.PAGE_DISCORD, self.PAGE_WATCHPARTY)
+                    self.stack.currentIndex()
+                    not in (self.PAGE_DISCORD, self.PAGE_WATCHPARTY, self.PAGE_WATCHPARTY_CHAT)
                 )
                 self._sync_watchparty_bar()
                 if self._pre_fs_was_maximized:
@@ -2510,6 +2516,22 @@ class MainWindow(QMainWindow):
             self.setStyleSheet(qss)
 
         apply_windows_dark_titlebar(int(self.winId()), p.base, is_light=p.is_light)
+        hide_window_titlebar_chrome(int(self.winId()), p.base)
+
+        tb_icon = render_brand_icon(p, circular_bg=False)
+        if app is not None:
+            app.setWindowIcon(tb_icon)
+        self.setWindowIcon(tb_icon)
+        if hasattr(self, "mini_bar"):
+            self.mini_bar.setWindowIcon(tb_icon)
+        if hasattr(self, "tray_icon"):
+            self.tray_icon.setIcon(tb_icon)
+        if hasattr(self, "brand_banner"):
+            self.brand_banner.update_theme(p)
+
+        if not self._cleaned_up and os.environ.get("SWIFTPLAY_DISABLE_OS_ICON_SYNC") != "1":
+            self._pending_os_icon_palette = p
+            self._os_icon_sync_timer.start()
 
         self.nav_yt.setIcon(render_icon("video", p.text, 17))
         self.nav_wl.setIcon(render_icon("bookmark", p.text, 17))
@@ -2622,6 +2644,33 @@ class MainWindow(QMainWindow):
                         card.update_theme(p)
                     except RuntimeError:
                         pass
+
+    def _flush_os_icon_sync(self) -> None:
+        if (
+            self._cleaned_up
+            or self._pending_os_icon_palette is None
+            or os.environ.get("SWIFTPLAY_DISABLE_OS_ICON_SYNC") == "1"
+        ):
+            return
+        pal = self._pending_os_icon_palette
+        sig = theme_icon_signature(pal)
+        if sig == self._last_os_icon_sig:
+            return
+        self._last_os_icon_sig = sig
+        try:
+            desktop_ico, taskbar_ico = write_theme_ico_pair(pal, USER_DATA_DIR / "icons")
+        except Exception:
+            return
+        try:
+            apply_window_taskbar_properties(int(self.winId()), icon_path=taskbar_ico)
+        except Exception:
+            pass
+        threading.Thread(
+            target=sync_windows_theme_icons,
+            args=(desktop_ico, taskbar_ico, 0),
+            name="SwiftPlayIconSync",
+            daemon=True,
+        ).start()
 
     # ------------------------------------------------------------------
     # Persistencia de última sesión + liberación en reposo
@@ -8912,7 +8961,8 @@ class MainWindow(QMainWindow):
                     self.setGeometry(self._pre_fs_geometry)
             self.sidebar.setVisible(not self._sidebar_hidden)
             self.top_bar.setVisible(
-                self.stack.currentIndex() not in (self.PAGE_DISCORD, self.PAGE_WATCHPARTY)
+                self.stack.currentIndex()
+                not in (self.PAGE_DISCORD, self.PAGE_WATCHPARTY, self.PAGE_WATCHPARTY_CHAT)
             )
             self._sync_watchparty_bar()
             self.video_panel.set_fullscreen_state(False)
@@ -8992,8 +9042,13 @@ class MainWindow(QMainWindow):
         elif discord_tab:
             dlg.select_discord_tab()
         dlg.normalization_changed.connect(self._on_normalization_changed)
+        dlg.setWindowIcon(self.windowIcon())
         dlg.theme_changed.connect(
-            lambda key, d=dlg: (self.apply_theme(key), d.on_theme_applied(key))
+            lambda key, d=dlg: (
+                self.apply_theme(key),
+                d.on_theme_applied(key),
+                d.setWindowIcon(self.windowIcon()),
+            )
         )
         dlg.account_changed.connect(self._on_account_changed)
         dlg.discord_token_changed.connect(self._on_discord_token_changed)
@@ -9177,6 +9232,10 @@ class MainWindow(QMainWindow):
         if app is not None:
             app.exit(RESTART_EXIT_CODE)
 
+    def showEvent(self, event) -> None:  # noqa: ANN001
+        super().showEvent(event)
+        hide_window_titlebar_chrome(int(self.winId()), self.palette.base)
+
     def nativeEvent(self, eventType, message):
         if is_win32_disabled_parent_click(message):
             modal = QApplication.activeModalWidget()
@@ -9271,6 +9330,9 @@ class MainWindow(QMainWindow):
             pass
         try:
             self._ram_log_timer.stop()
+            self._os_icon_sync_timer.stop()
+            if hasattr(self, "brand_banner"):
+                self.brand_banner.stop_animations()
         except Exception:
             pass
         try:

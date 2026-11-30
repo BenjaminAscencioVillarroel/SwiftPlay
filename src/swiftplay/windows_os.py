@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import threading
+from collections.abc import Sequence
 from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
@@ -132,7 +133,7 @@ def set_process_app_user_model_id(app_id: str = APP_USER_MODEL_ID) -> bool:
         return False
 
 
-def apply_window_taskbar_properties(hwnd: int) -> bool:
+def apply_window_taskbar_properties(hwnd: int, icon_path: Path | None = None) -> bool:
     """Fija AppUserModelID, comando de relanzamiento e ícono en el HWND para anclado."""
     if sys.platform != "win32" or not hwnd:
         return False
@@ -152,6 +153,7 @@ def apply_window_taskbar_properties(hwnd: int) -> bool:
         )
         if hr < 0 or not store_ptr:
             return False
+        target_icon = Path(icon_path) if icon_path is not None else ICON_ICO_PATH
         display_name = f"{APP_NAME} [{PROFILE_NAME}]" if IS_ISOLATED_PROFILE else APP_NAME
         return _write_property_store(
             store_ptr,
@@ -159,7 +161,7 @@ def apply_window_taskbar_properties(hwnd: int) -> bool:
                 (_PID_APP_USER_MODEL_ID, APP_USER_MODEL_ID),
                 (_PID_RELAUNCH_COMMAND, build_launch_command()),
                 (_PID_RELAUNCH_DISPLAY_NAME, display_name),
-                (_PID_RELAUNCH_ICON, f"{ICON_ICO_PATH},0"),
+                (_PID_RELAUNCH_ICON, f"{target_icon},0"),
             ],
         )
     except Exception:
@@ -345,7 +347,11 @@ def get_start_menu_shortcut_path() -> Path:
     return Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / f"{APP_NAME}.lnk"
 
 
-def _create_shortcut(shortcut_path: Path) -> Path:
+def _ps_quote(value: str) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _create_shortcut(shortcut_path: Path, icon_path: Path | None = None) -> Path:
     shortcut_path.parent.mkdir(parents=True, exist_ok=True)
     if shortcut_path.exists():
         try:
@@ -356,15 +362,15 @@ def _create_shortcut(shortcut_path: Path) -> Path:
     pyw = str(get_pythonw_executable())
     script = str(LAUNCH_SCRIPT_PATH)
     workdir = str(APP_ROOT)
-    icon = str(ICON_ICO_PATH)
+    icon = str(Path(icon_path) if icon_path is not None else ICON_ICO_PATH)
 
     ps_script = (
         "$ws = New-Object -ComObject WScript.Shell; "
-        f"$s = $ws.CreateShortcut('{shortcut_path}'); "
-        f"$s.TargetPath = '{pyw}'; "
-        f"$s.Arguments = '\"{script}\"'; "
-        f"$s.WorkingDirectory = '{workdir}'; "
-        f"$s.IconLocation = '{icon},0'; "
+        f"$s = $ws.CreateShortcut({_ps_quote(str(shortcut_path))}); "
+        f"$s.TargetPath = {_ps_quote(pyw)}; "
+        f"$s.Arguments = {_ps_quote('\"' + script + '\"')}; "
+        f"$s.WorkingDirectory = {_ps_quote(workdir)}; "
+        f"$s.IconLocation = {_ps_quote(f'{icon},0')}; "
         "$s.Description = 'SwiftPlay - YouTube y YouTube Music ultraliviano'; "
         "$s.Save()"
     )
@@ -383,12 +389,168 @@ def _create_shortcut(shortcut_path: Path) -> Path:
     return shortcut_path
 
 
-def create_desktop_shortcut() -> Path:
-    return _create_shortcut(get_desktop_shortcut_path())
+def create_desktop_shortcut(icon_path: Path | None = None) -> Path:
+    return _create_shortcut(get_desktop_shortcut_path(), icon_path=icon_path)
 
 
-def create_start_menu_shortcut() -> Path:
-    return _create_shortcut(get_start_menu_shortcut_path())
+def create_start_menu_shortcut(icon_path: Path | None = None) -> Path:
+    return _create_shortcut(get_start_menu_shortcut_path(), icon_path=icon_path)
+
+
+class _WTA_OPTIONS(ctypes.Structure):
+    _fields_ = [
+        ("dwFlags", wintypes.DWORD),
+        ("dwMask", wintypes.DWORD),
+    ]
+
+
+def _hex_to_colorref(hex_color: str) -> int:
+    raw = str(hex_color or "#0B0C0E").strip().lstrip("#")
+    if len(raw) != 6:
+        raw = "0B0C0E"
+    try:
+        r = int(raw[0:2], 16)
+        g = int(raw[2:4], 16)
+        b = int(raw[4:6], 16)
+        return (b << 16) | (g << 8) | r
+    except ValueError:
+        return 0x0E0C0B
+
+
+def hide_window_titlebar_chrome(hwnd: int, bg_hex: str = "#0B0C0E") -> bool:
+    """Oculta el ícono chico y texto superior de Windows preservando minimizar/maximizar/cerrar."""
+    if sys.platform != "win32" or not hwnd:
+        return False
+    applied = False
+    try:
+        uxtheme = ctypes.windll.uxtheme
+        uxtheme.SetWindowThemeAttribute.argtypes = [
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        uxtheme.SetWindowThemeAttribute.restype = ctypes.c_long
+        # WTA_NONCLIENT = 1, WTNCA_NODRAWCAPTION (0x1) | WTNCA_NODRAWICON (0x2)
+        opts = _WTA_OPTIONS(0x0003, 0x0003)
+        if uxtheme.SetWindowThemeAttribute(
+            wintypes.HWND(hwnd),
+            1,
+            ctypes.byref(opts),
+            ctypes.sizeof(opts),
+        ) >= 0:
+            applied = True
+    except Exception:
+        pass
+    try:
+        dwmapi = ctypes.windll.dwmapi
+        text_cr = ctypes.c_uint32(_hex_to_colorref(bg_hex))
+        dwmapi.DwmSetWindowAttribute(
+            ctypes.c_void_p(hwnd),
+            36,  # DWMWA_TEXT_COLOR igual al fondo de barra para evitar parpadeo en Win11
+            ctypes.byref(text_cr),
+            ctypes.sizeof(text_cr),
+        )
+    except Exception:
+        pass
+    try:
+        # SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
+        ctypes.windll.user32.SetWindowPos(
+            wintypes.HWND(hwnd),
+            None,
+            0,
+            0,
+            0,
+            0,
+            0x0002 | 0x0001 | 0x0004 | 0x0010 | 0x0020,
+        )
+    except Exception:
+        pass
+    return applied
+
+
+def get_pinned_taskbar_shortcut_paths() -> list[Path]:
+    """Devuelve accesos directos anclados en la barra de tareas de Windows que pertenezcan a SwiftPlay."""
+    if sys.platform != "win32":
+        return []
+    appdata = os.environ.get("APPDATA", "")
+    if not appdata:
+        return []
+    pinned_dir = (
+        Path(appdata)
+        / "Microsoft"
+        / "Internet Explorer"
+        / "Quick Launch"
+        / "User Pinned"
+        / "TaskBar"
+    )
+    if not pinned_dir.is_dir():
+        return []
+    return [p for p in pinned_dir.glob("SwiftPlay*.lnk") if p.is_file()]
+
+
+def sync_windows_theme_icons(
+    desktop_ico: Path,
+    taskbar_ico: Path | None = None,
+    hwnd: int = 0,
+    *,
+    shortcut_paths: Sequence[Path] | None = None,
+) -> bool:
+    """Sincroniza ícono sin fondo en taskbar/pinned/Menú Inicio y redondo en Escritorio."""
+    if sys.platform != "win32":
+        return False
+
+    tb_ico = Path(taskbar_ico) if taskbar_ico is not None else Path(desktop_ico)
+    desk_ico = Path(desktop_ico)
+
+    ok = True
+    if hwnd:
+        ok = apply_window_taskbar_properties(hwnd, icon_path=tb_ico) and ok
+
+    pairs: list[tuple[Path, str]] = []
+    if shortcut_paths is not None:
+        for p in shortcut_paths:
+            pp = Path(p)
+            if pp.exists():
+                pairs.append((pp, f"{desk_ico},0"))
+    elif IS_ISOLATED_PROFILE:
+        return ok
+    else:
+        desk_lnk = get_desktop_shortcut_path()
+        if desk_lnk.exists():
+            pairs.append((desk_lnk, f"{desk_ico},0"))
+        start_lnk = get_start_menu_shortcut_path()
+        if start_lnk.exists():
+            pairs.append((start_lnk, f"{tb_ico},0"))
+        for pin_lnk in get_pinned_taskbar_shortcut_paths():
+            pairs.append((pin_lnk, f"{tb_ico},0"))
+
+    if not pairs:
+        return ok
+
+    ps_entries = ", ".join(
+        f"@{{ P = {_ps_quote(str(lp))}; I = {_ps_quote(loc)} }}" for lp, loc in pairs
+    )
+    ps_script = (
+        "$ws = New-Object -ComObject WScript.Shell; "
+        f"foreach ($item in @({ps_entries})) {{ "
+        "if (Test-Path -LiteralPath $item.P) { "
+        "$s = $ws.CreateShortcut($item.P); "
+        "if ($s.IconLocation -ne $item.I) { $s.IconLocation = $item.I; $s.Save() } "
+        "} }"
+    )
+    try:
+        subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+            check=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        for lp, _loc in pairs:
+            set_shortcut_app_user_model_id(lp)
+        ctypes.windll.shell32.SHChangeNotify(0x08000000, 0x0000, None, None)
+    except Exception:
+        ok = False
+    return ok
 
 
 class _PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):

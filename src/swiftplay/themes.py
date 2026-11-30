@@ -125,15 +125,15 @@ class NotifyColorSpec:
 def build_custom_palette(
     base_hex: str,
     secondary_hex: str,
-    tertiary_hex: str,
+    tertiary_hex: str = "",
     *,
     key: str = "custom",
     name: str = "Personalizado",
 ) -> ThemePalette:
-    """Construye una paleta completa clara u oscura a partir de 3 colores (Base, Secundario, Terciario)."""
+    """Construye una paleta completa clara u oscura a partir de 2 colores (Primario y Secundario)."""
     base = normalize_hex_color(base_hex, "#111318")
     sec = normalize_hex_color(secondary_hex, "#6366F1")
-    ter = normalize_hex_color(tertiary_hex, "#F59E0B")
+    ter = sec
     is_light = _relative_luminance(base) > 0.42
 
     if is_light:
@@ -306,9 +306,9 @@ THEMES: dict[str, ThemePalette] = {
         play_border="#F2F4F8",
         play_pressed="#AEB7C4",
         row_hover="#24272F",
-        tertiary="#8B5CF6",
-        tertiary_hover="#A78BFA",
-        tertiary_text="#FFFFFF",
+        tertiary="#CFD5DF",
+        tertiary_hover="#E4E8EE",
+        tertiary_text="#0B0C0E",
         is_light=False,
         active_text="#F1F3F6",
     ),
@@ -449,13 +449,13 @@ def get_notification_color(
     if key == "theme" and palette is not None:
         return NotifyColorSpec(
             key="theme",
-            name="Color 3 (Paleta)",
-            badge_bg=palette.tertiary,
-            border=palette.tertiary,
-            hover_border=palette.tertiary_hover,
-            tint_rgba=_hex_to_rgba(palette.tertiary, 38),
-            hover_tint_rgba=_hex_to_rgba(palette.tertiary, 60),
-            badge_text=palette.tertiary_text,
+            name="Color 2 (Paleta)",
+            badge_bg=palette.accent,
+            border=palette.accent,
+            hover_border=palette.accent_hover,
+            tint_rgba=_hex_to_rgba(palette.accent, 38),
+            hover_tint_rgba=_hex_to_rgba(palette.accent, 60),
+            badge_text=palette.accent_text,
         )
     return NOTIFICATION_COLORS.get(key, NOTIFICATION_COLORS["purple"])
 
@@ -469,10 +469,11 @@ def get_theme(
 ) -> ThemePalette:
     key = str(theme_key or "").strip().lower()
     if key == "custom":
+        sec = custom_secondary or "#6366F1"
         return build_custom_palette(
             custom_base or "#111318",
-            custom_secondary or "#6366F1",
-            custom_tertiary or "#F59E0B",
+            sec,
+            sec,
             key="custom",
             name="Personalizado",
         )

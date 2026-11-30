@@ -34,9 +34,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from swiftplay.paths import APP_NAME, ICON_PNG_PATH
+from swiftplay.paths import APP_NAME
 from swiftplay.themes import NotifyColorSpec, ThemePalette, get_notification_color
 from swiftplay.thumb_cache import ThumbnailCache
+from swiftplay.ui.brand_logo import render_brand_pixmap
 from swiftplay.ui.icons import render_icon
 
 _GWL_EXSTYLE = -20
@@ -188,20 +189,8 @@ class DiscordMessageToast(QWidget):
         self.preview_lbl.setStyleSheet(
             f"background-color: transparent; color: {self._palette.text2}; font-size: 13px; font-weight: 400;"
         )
-        if ICON_PNG_PATH.exists():
-            pm = QPixmap(str(ICON_PNG_PATH)).scaled(
-                18,
-                18,
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-            self.app_icon_lbl.setPixmap(pm)
-            self.app_icon_lbl.setStyleSheet("background-color: transparent; border: none;")
-        else:
-            self.app_icon_lbl.setPixmap(render_icon("video", nc.badge_text, 13).pixmap(QSize(13, 13)))
-            self.app_icon_lbl.setStyleSheet(
-                f"background-color: {nc.badge_bg}; border: none; border-radius: 5px;"
-            )
+        self.app_icon_lbl.setPixmap(render_brand_pixmap(self._palette, size=18, circular_bg=True))
+        self.app_icon_lbl.setStyleSheet("background-color: transparent; border: none;")
         self.close_btn.setIcon(render_icon("close", self._palette.text2, 12))
         self.close_btn.setStyleSheet(
             "QPushButton { background-color: transparent; border: none; border-radius: 11px; padding: 0px; }"

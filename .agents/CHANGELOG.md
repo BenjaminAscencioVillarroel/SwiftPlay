@@ -14,6 +14,19 @@ Chronological log of major milestones and design changes for AI context continui
 
 ---
 
+## 2026-11-30 (2) — Píldora Interactiva SwiftPlay, Barra Limpia Windows, Íconos Separados y Sistema de 2 Colores
+- **Files:** `src/swiftplay/themes.py`, `src/swiftplay/ui/settings_dialog.py`, `src/swiftplay/ui/brand_logo.py`, `src/swiftplay/windows_os.py`, `src/swiftplay/main.py`, `src/swiftplay/ui/main_window.py`, `src/swiftplay/ui/discord_notification.py`, `assets/swiftplay.ico`, `assets/swiftplay.png`, `scripts/verify_swiftplay.py`
+- **Changes / Decisions:**
+  - **Simplificación a 2 colores (`themes.py`, `settings_dialog.py`):** Unificación a Color 1 (Primario / base y superficies) y Color 2 (Secundario / botones, etiquetas, avisos y logo); `tertiary` refleja `accent` manteniendo compatibilidad retroactiva y Ajustes muestra solo 2 selectores libres (`1. Primario` y `2. Secundario`).
+  - **Logo vectorial ±10% y píldora `BrandBannerWidget` Opción A (`brand_logo.py`, `main_window.py`):**
+    - Gradiente del logo usando solo Color 2 (`+10%` claro arriba → Color 2 al centro → `-10%` oscuro abajo).
+    - Nueva píldora interactiva arriba a la izquierda en el sidebar (fondo degradado oscuro→medio de Color 2, logo gigante de fondo al `230%`, texto `"SwiftPlay"` grande en Color 2 con borde Color 1 que se invierte a Color 1 con borde Color 2 exactamente donde cruza al logo, y animación de brillo diagonal + escala suave `+4.2%` en hover).
+  - **Íconos sin fondo en barra/bandeja/TaskMgr y redondo en Escritorio (`windows_os.py`, `main.py`, `main_window.py`):**
+    - Escritorio `.lnk`: badge circular (`circular_bg=True`, relleno Color 1 y glifo al `94%`).
+    - Barra de tareas (abierta y anclada `User Pinned\TaskBar`), Menú Inicio, Administrador de tareas (pestaña Procesos), Alt+Tab y bandeja: glifo limpio sin fondo al `114%` (`circular_bg=False`).
+    - Barra superior nativa limpia con `hide_window_titlebar_chrome(...)` (`SetWindowThemeAttribute` `WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON`) ocultando el ícono chico y el texto junto a minimizar/maximizar/cerrar.
+- **Verified:** `py_compile`, `scripts/verify_swiftplay.py` `[1/6]`–`[6/6]`.
+
 ## 2026-11-30 (1) — Fix Scroll/Sync en Chats, Instancia de Prueba y Reorganización de Ajustes
 - **Files:** `src/swiftplay/main.py`, `src/swiftplay/ui/watchparty_chat_panel.py`, `src/swiftplay/ui/main_window.py`, `src/swiftplay/ui/settings_dialog.py`, `scripts/verify_swiftplay.py`
 - **Changes / Decisions:**

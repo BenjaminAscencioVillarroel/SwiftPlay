@@ -474,24 +474,26 @@ def test_storage_config_themes() -> None:
     for tkey, pal in THEMES.items():
         distinct_shades = {pal.base, pal.surface1, pal.surface2, pal.active_bg, pal.accent}
         assert len(distinct_shades) == 5, f"Tema {tkey} debe combinar tonos base, medios y secundarios distintos"
-        assert pal.tertiary.startswith("#") and pal.tertiary != pal.base, f"Falta Color 3 (tertiary) válido en {tkey}"
+        assert pal.tertiary == pal.accent and pal.tertiary != pal.base, (
+            f"Sistema de 2 colores: tertiary debe unificarse con Color 2 (accent) en {tkey}"
+        )
         tqss = build_stylesheet(tkey)
         assert tqss.count("{") == tqss.count("}"), f"QSS desbalanceado en tema {tkey}"
-        for tok in (pal.base, pal.surface2, pal.active_bg, pal.accent, pal.tertiary):
+        for tok in (pal.base, pal.surface2, pal.active_bg, pal.accent):
             assert tok in tqss, f"Falta tono {tok} en QSS de {tkey}"
 
-    cust_light = build_custom_palette("#F5F2EB", "#2563EB", "#EA580C")
-    cust_dark = build_custom_palette("#0D0F14", "#6366F1", "#F59E0B")
+    cust_light = build_custom_palette("#F5F2EB", "#2563EB")
+    cust_dark = build_custom_palette("#0D0F14", "#6366F1")
     assert cust_light.is_light is True and cust_dark.is_light is False
+    assert cust_light.tertiary == "#2563EB" and cust_dark.tertiary == "#6366F1"
     cust_qss = build_stylesheet(
         "custom",
         notify_color="theme",
         custom_base="#F5F2EB",
         custom_secondary="#2563EB",
-        custom_tertiary="#EA580C",
     )
     assert cust_qss.count("{") == cust_qss.count("}")
-    for tok in ("#F5F2EB", "#2563EB", "#EA580C"):
+    for tok in ("#F5F2EB", "#2563EB"):
         assert tok in cust_qss, f"Falta color personalizado {tok} en QSS custom"
 
     with tempfile.TemporaryDirectory() as tmp_th:
@@ -778,7 +780,10 @@ def test_gui_and_libmpv_smoke(
         assert set_process_app_user_model_id(), "Falló SetCurrentProcessExplicitAppUserModelID"
     app = QApplication.instance() or QApplication(sys.argv)
 
-    with tempfile.TemporaryDirectory() as tmp_sess:
+    prev_disable_icon_sync = os.environ.get("SWIFTPLAY_DISABLE_OS_ICON_SYNC")
+    os.environ["SWIFTPLAY_DISABLE_OS_ICON_SYNC"] = "1"
+    try:
+      with tempfile.TemporaryDirectory() as tmp_sess:
         temp_state_path = Path(tmp_sess) / "session_state.json"
         temp_ram_log = Path(tmp_sess) / "ram_log.txt"
         win = MainWindow(session_state_path=temp_state_path, ram_log_path=temp_ram_log)
@@ -2204,6 +2209,8 @@ def test_gui_and_libmpv_smoke(
 
             # Verificar WatchParty GUI: card persona expandible -> grilla 2x2 de 4 subcards (YT / Twitch / Kick / Music) y anti-eco
             win.watchparty_svc.stop()
+            orig_wp_req_refresh = win.watchparty_svc.request_refresh
+            win.watchparty_svc.request_refresh = lambda: None  # type: ignore[method-assign]
             win._switch_page(win.PAGE_WATCHPARTY)
             app.processEvents()
             wp_pnl = win.watchparty_panel
@@ -2519,6 +2526,8 @@ def test_gui_and_libmpv_smoke(
             win._switch_page(win.PAGE_WATCHPARTY)
             app.processEvents()
             assert wp_pnl._friends_dirty is False, "Al mostrar WatchParty debe limpiarse el flag diferido"
+            win.watchparty_svc.request_refresh = orig_wp_req_refresh  # type: ignore[method-assign]
+            win.watchparty_svc.stop()
             prev_wp_url = win.cfg.watchparty_relay_url
             prev_wp_en = win.cfg.watchparty_enabled
             try:
@@ -4352,6 +4361,38 @@ def test_gui_and_libmpv_smoke(
             f"RamLogger no rotó el archivo al superar max_bytes ({rot_log.stat().st_size})"
         )
 
+        # Verificar logo vectorial dinámico (badge circular Color 1 + silueta taskbar + ICO 7 tamaños + rotación hash)
+        from swiftplay.themes import build_custom_palette, get_theme as _get_logo_theme
+        from swiftplay.ui.brand_logo import (
+            build_ico_bytes,
+            render_brand_image,
+            theme_icon_signature,
+            write_theme_ico_pair,
+        )
+
+        pal_grn = _get_logo_theme("emerald_mint")
+        img_circ = render_brand_image(pal_grn, size=64, circular_bg=True)
+        img_glyph = render_brand_image(pal_grn, size=64, circular_bg=False)
+        assert img_circ.pixelColor(0, 0).alpha() == 0, "Esquina externa del ícono circular debe ser transparente"
+        assert img_circ.pixelColor(32, 8).alpha() == 255, "Centro del círculo Color 1 debe ser opaco"
+        assert img_glyph.pixelColor(2, 2).alpha() == 0, "Variante taskbar debe tener fondo transparente"
+        assert any(
+            img_glyph.pixelColor(x, y).alpha() > 0
+            for x in range(16, 48, 2)
+            for y in range(16, 48, 2)
+        ), "Silueta taskbar debe tener píxeles visibles"
+        ico_bytes = build_ico_bytes(pal_grn, circular_bg=True)
+        assert ico_bytes[:6] == b"\x00\x00\x01\x00\x07\x00", "Cabecera .ico de 7 resoluciones inválida"
+
+        icons_tmp = Path(tmp_sess) / "icons_rot"
+        d_ico1, t_ico1 = write_theme_ico_pair(pal_grn, icons_tmp)
+        assert d_ico1.exists() and t_ico1.exists()
+        pal_cus = build_custom_palette("#14081E", "#D946EF", "#6D28D9", key="c_logo", name="Logo")
+        d_ico2, t_ico2 = write_theme_ico_pair(pal_cus, icons_tmp)
+        assert d_ico2.exists() and t_ico2.exists()
+        assert theme_icon_signature(pal_grn) != theme_icon_signature(pal_cus)
+        assert not d_ico1.exists() and not t_ico1.exists(), "Los .ico anteriores deben limpiarse al rotar firma"
+
         # Probar restauración de sesión al abrir (barra inferior + banner Continuar sin cargar libmpv)
         restore_path = Path(tmp_sess) / "restore_state.json"
         save_session_state(
@@ -4370,6 +4411,16 @@ def test_gui_and_libmpv_smoke(
         win2.sound_fx.set_output_enabled(False)
         win2.show()
         app.processEvents()
+        orig_win2_theme = win2.cfg.theme
+        win2.apply_theme("emerald_mint")
+        assert win2.brand_banner.width() > 40 and not win2.brand_banner.grab().isNull(), (
+            "Píldora BrandBannerWidget debe renderizar al cambiar tema"
+        )
+        assert not win2.windowIcon().isNull(), "WindowIcon dinámico debe asignarse al cambiar tema"
+        from swiftplay.windows_os import hide_window_titlebar_chrome
+        if sys.platform == "win32":
+            assert isinstance(hide_window_titlebar_chrome(int(win2.winId()), win2.palette.base), bool)
+        win2.apply_theme(orig_win2_theme)
         assert win2.video_player._mpv is None, "Sesión restaurada no debe cargar libmpv todavía"
         assert win2._video_item is not None and win2._video_item.video_id == "v_res"
         assert abs(win2._video_pos - 95.0) < 0.2
@@ -4379,6 +4430,11 @@ def test_gui_and_libmpv_smoke(
         win2._cleanup_before_exit()
         win2.close()
         app.processEvents()
+    finally:
+        if prev_disable_icon_sync is None:
+            os.environ.pop("SWIFTPLAY_DISABLE_OS_ICON_SYNC", None)
+        else:
+            os.environ["SWIFTPLAY_DISABLE_OS_ICON_SYNC"] = prev_disable_icon_sync
 
     print("   OK: Smoke test completo de GUI + libmpv lazy + restauración de sesión pasado.")
     return ram_mb

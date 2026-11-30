@@ -9,14 +9,13 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from PySide6.QtCore import QCoreApplication, Qt
-from PySide6.QtGui import QIcon, QPixmapCache
+from PySide6.QtGui import QPixmapCache
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication
 
 from swiftplay.paths import (
     APP_NAME,
     APP_ROOT,
-    ICON_ICO_PATH,
     IS_ISOLATED_PROFILE,
     LAUNCH_SCRIPT_PATH,
     PROFILE_NAME,
@@ -145,8 +144,6 @@ def main() -> int:
     app.setApplicationName(APP_NAME)
     app.setQuitOnLastWindowClosed(bool(IS_ISOLATED_PROFILE))
     QPixmapCache.setCacheLimit(4096)
-    if ICON_ICO_PATH.exists():
-        app.setWindowIcon(QIcon(str(ICON_ICO_PATH)))
 
     if _send_ipc_command(b"SHOW"):
         return 0
