@@ -48,6 +48,7 @@ MONO_FRAME_BYTES = FRAME_SAMPLES * 2  # 1920 bytes (int16 mono)
 PCM_FRAME_BYTES = FRAME_SAMPLES * CHANNELS * 2  # 3840 bytes (int16 stereo)
 SILENCE_PCM = b"\x00" * PCM_FRAME_BYTES
 OPUS_SILENCE = b"\xf8\xff\xfe"
+_PORTAUDIO_LOCK = threading.RLock()
 
 _AUDIOOP_CACHE: Any = None
 _SCREEN_SHARE_URL_RE = re.compile(
@@ -495,7 +496,7 @@ class _DeepFilterMicDsp:
                     try:
                         from swiftplay.windows_os import trim_process_memory
 
-                        trim_process_memory(collect_gc=True)
+                        trim_process_memory(collect_gc=False)
                     except Exception:
                         pass
             finally:
@@ -1691,9 +1692,10 @@ def list_audio_devices() -> dict[str, list[dict[str, Any]]]:
     ]
 
     try:
-        devices = sd.query_devices()
-        hostapis = sd.query_hostapis()
-        default_in, default_out = sd.default.device
+        with _PORTAUDIO_LOCK:
+            devices = sd.query_devices()
+            hostapis = sd.query_hostapis()
+            default_in, default_out = sd.default.device
     except Exception:
         return {"inputs": inputs, "outputs": outputs}
 
@@ -1788,17 +1790,18 @@ def resolve_device_candidates(
         try:
             import sounddevice as sd
 
-            apis = sd.query_hostapis()
-            ch_key = "max_input_channels" if kind == "input" else "max_output_channels"
-            def_key = "default_input_device" if kind == "input" else "default_output_device"
-            for api in apis:
-                if "wasapi" in str(api.get("name") or "").lower():
-                    raw_idx = api.get(def_key, -1)
-                    if raw_idx is not None and int(raw_idx) >= 0:
-                        idx = int(raw_idx)
-                        info = sd.query_devices(idx)
-                        if isinstance(info, dict) and int(info.get(ch_key) or 0) > 0:
-                            return [idx, None]
+            with _PORTAUDIO_LOCK:
+                apis = sd.query_hostapis()
+                ch_key = "max_input_channels" if kind == "input" else "max_output_channels"
+                def_key = "default_input_device" if kind == "input" else "default_output_device"
+                for api in apis:
+                    if "wasapi" in str(api.get("name") or "").lower():
+                        raw_idx = api.get(def_key, -1)
+                        if raw_idx is not None and int(raw_idx) >= 0:
+                            idx = int(raw_idx)
+                            info = sd.query_devices(idx)
+                            if isinstance(info, dict) and int(info.get(ch_key) or 0) > 0:
+                                return [idx, None]
         except Exception:
             pass
         return [None]
@@ -1809,8 +1812,9 @@ def resolve_device_candidates(
     try:
         import sounddevice as sd
 
-        devs = sd.query_devices()
-        apis = sd.query_hostapis()
+        with _PORTAUDIO_LOCK:
+            devs = sd.query_devices()
+            apis = sd.query_hostapis()
         ch_key = "max_input_channels" if kind == "input" else "max_output_channels"
         scored: list[tuple[int, int, int]] = []
         prefix = target[:18]
@@ -1893,6 +1897,7 @@ class AudioEngine:
 
         self._lock = threading.Lock()
         self._running = False
+        self._starting = False
         self._input_stream: Any = None
         self._output_stream: Any = None
         self._in_sr = SAMPLE_RATE
@@ -2000,10 +2005,14 @@ class AudioEngine:
 
     def start(self) -> None:
         with self._lock:
-            if self._running:
+            if self._running or self._starting:
                 return
+            self._starting = True
             self._running = True
-            self._started_at = time.monotonic()
+            now_m = time.monotonic()
+            self._started_at = now_m
+            self._in_opened_at = now_m
+            self._out_opened_at = now_m
             self._in_candidate_skip = 0
             self._out_candidate_skip = 0
             self._in_recoveries = 0
@@ -2023,19 +2032,26 @@ class AudioEngine:
                     break
 
         try:
-            from swiftplay.windows_os import set_realtime_audio_process_priority
+            try:
+                from swiftplay.windows_os import set_realtime_audio_process_priority
 
-            set_realtime_audio_process_priority(True)
+                set_realtime_audio_process_priority(True)
+            except Exception:
+                pass
+            self._open_output_stream()
+            self._open_input_stream()
+            self._mic_thread = threading.Thread(
+                target=self._mic_sender_loop,
+                daemon=True,
+                name="discord-mic-sender",
+            )
+            self._mic_thread.start()
         except Exception:
-            pass
-        self._open_output_stream()
-        self._open_input_stream()
-        self._mic_thread = threading.Thread(
-            target=self._mic_sender_loop,
-            daemon=True,
-            name="discord-mic-sender",
-        )
-        self._mic_thread.start()
+            self.stop()
+            raise
+        finally:
+            with self._lock:
+                self._starting = False
 
     def restart_streams(self) -> None:
         if not self._running:
@@ -2047,91 +2063,96 @@ class AudioEngine:
     def _close_stream(stream: Any) -> None:
         if stream is None:
             return
-        try:
-            stream.stop()
-        except Exception:
-            pass
-        try:
-            stream.close()
-        except Exception:
-            pass
+        with _PORTAUDIO_LOCK:
+            try:
+                stream.stop()
+            except Exception:
+                pass
+            try:
+                stream.close()
+            except Exception:
+                pass
 
     @staticmethod
     def _safe_query_device(
         sd: Any, dev_idx: int | None, default_slot: int
     ) -> dict[str, Any] | None:
         try:
-            if dev_idx is None:
-                defs = getattr(getattr(sd, "default", None), "device", None)
-                real_idx = (
-                    defs[default_slot]
-                    if isinstance(defs, (list, tuple)) and len(defs) > default_slot
-                    else None
-                )
-                if real_idx is None or int(real_idx) < 0:
-                    return None
-                info = sd.query_devices(int(real_idx))
-            else:
-                info = sd.query_devices(dev_idx)
-            return info if isinstance(info, dict) else None
+            with _PORTAUDIO_LOCK:
+                if dev_idx is None:
+                    defs = getattr(getattr(sd, "default", None), "device", None)
+                    real_idx = (
+                        defs[default_slot]
+                        if isinstance(defs, (list, tuple)) and len(defs) > default_slot
+                        else None
+                    )
+                    if real_idx is None or int(real_idx) < 0:
+                        return None
+                    info = sd.query_devices(int(real_idx))
+                else:
+                    info = sd.query_devices(dev_idx)
+                return info if isinstance(info, dict) else None
         except Exception:
             return None
 
     def check_and_recover_streams(self, now: float | None = None) -> tuple[bool, bool]:
         """Reabre streams congelados al iniciar o bloqueados a mitad de llamada."""
-        if not self._running:
+        if not self._running or self._starting:
             return False, False
-        t = time.monotonic() if now is None else float(now)
-        rec_in = False
-        rec_out = False
+        with _PORTAUDIO_LOCK:
+            if not self._running or self._starting:
+                return False, False
+            t = time.monotonic() if now is None else float(now)
+            rec_in = False
+            rec_out = False
 
-        in_cold_stale = (t - self._in_opened_at) >= 1.2 and (
-            self._input_stream is None
-            or self._in_cb_count == 0
-            or not getattr(self._input_stream, "active", True)
-        )
-        in_mid_stall = (
-            self._in_cb_count > 0
-            and self._last_in_cb_ts > 0.0
-            and (t - self._last_in_cb_ts) >= 2.0
-        )
-        if in_mid_stall and (self._last_in_cb_ts - self._in_opened_at) >= 10.0:
-            self._in_recoveries = 0
-        if (in_cold_stale or in_mid_stall) and self._in_recoveries < 6:
-            with self._lock:
-                old_in = self._input_stream
-                self._input_stream = None
-            self._close_stream(old_in)
-            if in_cold_stale:
-                self._in_candidate_skip += 1
-            self._in_recoveries += 1
-            self._open_input_stream()
-            rec_in = True
+            in_cold_stale = (t - self._in_opened_at) >= 2.5 and (
+                self._input_stream is None
+                or self._in_cb_count == 0
+                or not getattr(self._input_stream, "active", True)
+            )
+            in_mid_stall = (
+                self._in_cb_count > 0
+                and self._last_in_cb_ts > 0.0
+                and (t - self._last_in_cb_ts) >= 2.0
+            )
+            if in_mid_stall and (self._last_in_cb_ts - self._in_opened_at) >= 10.0:
+                self._in_recoveries = 0
+            if (in_cold_stale or in_mid_stall) and self._in_recoveries < 6:
+                with self._lock:
+                    old_in = self._input_stream
+                    self._input_stream = None
+                self._close_stream(old_in)
+                if in_cold_stale:
+                    self._in_candidate_skip += 1
+                self._in_recoveries += 1
+                self._open_input_stream()
+                rec_in = True
 
-        out_cold_stale = (t - self._out_opened_at) >= 1.2 and (
-            self._output_stream is None
-            or self._out_cb_count == 0
-            or not getattr(self._output_stream, "active", True)
-        )
-        out_mid_stall = (
-            self._out_cb_count > 0
-            and self._last_out_cb_ts > 0.0
-            and (t - self._last_out_cb_ts) >= 1.5
-        )
-        if out_mid_stall and (self._last_out_cb_ts - self._out_opened_at) >= 10.0:
-            self._out_recoveries = 0
-        if (out_cold_stale or out_mid_stall) and self._out_recoveries < 6:
-            with self._lock:
-                old_out = self._output_stream
-                self._output_stream = None
-            self._close_stream(old_out)
-            if out_cold_stale:
-                self._out_candidate_skip += 1
-            self._out_recoveries += 1
-            self._open_output_stream()
-            rec_out = True
+            out_cold_stale = (t - self._out_opened_at) >= 2.5 and (
+                self._output_stream is None
+                or self._out_cb_count == 0
+                or not getattr(self._output_stream, "active", True)
+            )
+            out_mid_stall = (
+                self._out_cb_count > 0
+                and self._last_out_cb_ts > 0.0
+                and (t - self._last_out_cb_ts) >= 1.5
+            )
+            if out_mid_stall and (self._last_out_cb_ts - self._out_opened_at) >= 10.0:
+                self._out_recoveries = 0
+            if (out_cold_stale or out_mid_stall) and self._out_recoveries < 6:
+                with self._lock:
+                    old_out = self._output_stream
+                    self._output_stream = None
+                self._close_stream(old_out)
+                if out_cold_stale:
+                    self._out_candidate_skip += 1
+                self._out_recoveries += 1
+                self._open_output_stream()
+                rec_out = True
 
-        return rec_in, rec_out
+            return rec_in, rec_out
 
     def stop(self) -> None:
         with self._lock:
@@ -2211,28 +2232,32 @@ class AudioEngine:
                 rate_pairs.append((def_sr, ch))
             for sr, nch in rate_pairs:
                 for lat in (0.02, "low", 0.035):
+                    stream = None
                     try:
-                        self._out_sr = sr
-                        self._out_channels = nch
-                        self._out_rate_state = None
-                        self._out_buf.clear()
-                        stream = sd.RawOutputStream(
-                            samplerate=sr,
-                            blocksize=0,
-                            device=dev_idx,
-                            channels=nch,
-                            dtype="int16",
-                            latency=lat,
-                            callback=self._output_callback,
-                        )
-                        stream.start()
-                        self._output_stream = stream
-                        if offset > 0 and n_cands > 0:
-                            self._out_candidate_skip = (skip + offset) % n_cands
-                        self._out_opened_at = time.monotonic()
-                        return
+                        with _PORTAUDIO_LOCK:
+                            self._out_sr = sr
+                            self._out_channels = nch
+                            self._out_rate_state = None
+                            self._out_buf.clear()
+                            stream = sd.RawOutputStream(
+                                samplerate=sr,
+                                blocksize=0,
+                                device=dev_idx,
+                                channels=nch,
+                                dtype="int16",
+                                latency=lat,
+                                callback=self._output_callback,
+                            )
+                            stream.start()
+                            self._output_stream = stream
+                            if offset > 0 and n_cands > 0:
+                                self._out_candidate_skip = (skip + offset) % n_cands
+                            self._out_opened_at = time.monotonic()
+                            return
                     except Exception as exc:
                         last_err = exc
+                        if stream is not None:
+                            self._close_stream(stream)
 
         if last_err is not None:
             self._on_warning(f"No se pudo abrir la salida de audio: {last_err}")
@@ -2271,28 +2296,32 @@ class AudioEngine:
 
             for sr, nch in rate_pairs:
                 for lat in (0.02, "low", 0.03):
+                    stream = None
                     try:
-                        self._in_sr = sr
-                        self._in_channels = nch
-                        self._in_rate_state = None
-                        self._in_mono_buf.clear()
-                        stream = sd.RawInputStream(
-                            samplerate=sr,
-                            blocksize=0,
-                            device=dev_idx,
-                            channels=nch,
-                            dtype="int16",
-                            latency=lat,
-                            callback=self._input_callback,
-                        )
-                        stream.start()
-                        self._input_stream = stream
-                        if offset > 0 and n_cands > 0:
-                            self._in_candidate_skip = (skip + offset) % n_cands
-                        self._in_opened_at = time.monotonic()
-                        return
+                        with _PORTAUDIO_LOCK:
+                            self._in_sr = sr
+                            self._in_channels = nch
+                            self._in_rate_state = None
+                            self._in_mono_buf.clear()
+                            stream = sd.RawInputStream(
+                                samplerate=sr,
+                                blocksize=0,
+                                device=dev_idx,
+                                channels=nch,
+                                dtype="int16",
+                                latency=lat,
+                                callback=self._input_callback,
+                            )
+                            stream.start()
+                            self._input_stream = stream
+                            if offset > 0 and n_cands > 0:
+                                self._in_candidate_skip = (skip + offset) % n_cands
+                            self._in_opened_at = time.monotonic()
+                            return
                     except Exception as exc:
                         last_err = exc
+                        if stream is not None:
+                            self._close_stream(stream)
 
         if last_err is not None:
             self._on_warning(f"Sin micrófono disponible (modo solo escucha): {last_err}")
@@ -3821,6 +3850,30 @@ class DiscordWorkerApp:
         async def on_resumed() -> None:
             self._gw_backoff = 2.0
             self._write_voice_diag("GATEWAY_RESUMED")
+            self._schedule_active_chat_refresh()
+
+        async def _refresh_active_chat_safe() -> None:
+            try:
+                if (
+                    self._active_chat_kind == "channel"
+                    and self._active_chat_id
+                    and self._active_guild_id
+                ):
+                    await self._open_text_channel(self._active_guild_id, self._active_chat_id)
+                elif self._active_chat_kind == "dm" and self._active_chat_id:
+                    await self._open_dm(self._active_chat_id)
+            except Exception:
+                pass
+
+        def _schedule_active_chat_refresh() -> None:
+            if not self._active_chat_kind or not self._active_chat_id:
+                return
+            try:
+                asyncio.create_task(_refresh_active_chat_safe())
+            except Exception:
+                pass
+
+        self._schedule_active_chat_refresh = _schedule_active_chat_refresh  # type: ignore[attr-defined]
 
         @client.event
         async def on_ready() -> None:
@@ -3851,6 +3904,7 @@ class DiscordWorkerApp:
                     pass
             if self._active_guild_id:
                 await self._select_guild(self._active_guild_id)
+            _schedule_active_chat_refresh()
             try:
                 self._ensure_audio_engine().warmup_async()
             except Exception:
@@ -3886,12 +3940,6 @@ class DiscordWorkerApp:
                 and (self._vc is None or not self._vc.is_connected())
             ):
                 asyncio.create_task(self._schedule_auto_rejoin("gateway_ready"))
-            try:
-                from swiftplay.windows_os import trim_process_memory
-
-                trim_process_memory(collect_gc=True)
-            except Exception:
-                pass
 
         @client.event
         async def on_guild_join(_guild: Any) -> None:
@@ -4001,7 +4049,10 @@ class DiscordWorkerApp:
                             "is_self": bool(payload.get("is_self", False)),
                         },
                     )
-                if self._active_chat_kind == "channel" and ch_id == self._active_chat_id:
+                if (
+                    (self._active_chat_kind == "channel" and ch_id == self._active_chat_id)
+                    or (self._active_guild_id and int(guild.id) == self._active_guild_id)
+                ):
                     self.emit_event(
                         "chat_message",
                         {
@@ -5511,11 +5562,27 @@ class DiscordWorkerApp:
 
 
 def main() -> int:
+    import faulthandler
     import locale
     import site
 
     if sys.stderr is None:
         sys.stderr = open(os.devnull, "w", encoding="utf-8")
+    fault_fh = None
+    try:
+        from swiftplay.paths import LOGS_DIR
+
+        LOGS_DIR.mkdir(parents=True, exist_ok=True)
+        fault_path = LOGS_DIR / "discord_worker_fault.log"
+        if fault_path.exists() and fault_path.stat().st_size > 100_000:
+            fault_path.write_text("", encoding="utf-8")
+        fault_fh = open(fault_path, "a", encoding="utf-8")
+        faulthandler.enable(file=fault_fh, all_threads=True)
+    except Exception:
+        try:
+            faulthandler.enable(all_threads=True)
+        except Exception:
+            pass
     venv_env = os.environ.get("VIRTUAL_ENV")
     if venv_env:
         site_dir = os.path.join(venv_env, "Lib", "site-packages")

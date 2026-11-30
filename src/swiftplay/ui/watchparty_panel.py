@@ -1,4 +1,4 @@
-"""Panel nativo de WatchParty: amigos en vivo, sub-cards YouTube/Twitch/Music y control cruzado."""
+"""Panel nativo de WatchParty: amigos en vivo, sub-cards 2x2 YouTube/Twitch/Kick/Music y control cruzado."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -85,7 +86,7 @@ def _rounded_pixmap(pix: QPixmap, width: int, height: int, radius: int) -> QPixm
 
 
 class _FriendHeaderRow(QWidget):
-    """Cabecera clicable de card de amigo para expandir o colapsar sus 3 sub-cards."""
+    """Cabecera clicable de card de amigo para expandir o colapsar sus 4 sub-cards."""
 
     clicked = Signal()
 
@@ -98,14 +99,14 @@ class _FriendHeaderRow(QWidget):
 
 
 class _WatchPartySubCard(QFrame):
-    """Sub-card de actividad individual (YouTube, Twitch o YT Music) dentro de un amigo."""
+    """Sub-card de actividad individual (YouTube, Twitch, Kick o YT Music) dentro de un amigo."""
 
     action_clicked = Signal(str)  # "video" | "music"
 
     def __init__(
         self,
         *,
-        slot_kind: str,  # "youtube" | "twitch" | "music"
+        slot_kind: str,  # "youtube" | "twitch" | "kick" | "music"
         deck: str,
         title_badge: str,
         palette: ThemePalette,
@@ -206,12 +207,9 @@ class _WatchPartySubCard(QFrame):
 
         self.live_lbl.setVisible(self.slot_kind in ("twitch", "kick") and has_media)
 
-        if self.slot_kind in ("twitch", "kick") and isinstance(self._state, dict):
-            eff_kind = "kick" if self._state.get("kind") == "kick" else "twitch"
-            self.badge_lbl.setText("Kick" if eff_kind == "kick" else "Twitch")
-            ico_n = "kick" if eff_kind == "kick" else "live"
-            ico_c = "#53FC18" if eff_kind == "kick" else "#A855F7"
-            self.ico_lbl.setPixmap(render_icon(ico_n, ico_c, 15).pixmap(15, 15))
+        if self.slot_kind == "kick":
+            self.badge_lbl.setText("Kick")
+            self.ico_lbl.setPixmap(render_icon("kick", "#53FC18", 15).pixmap(15, 15))
         elif self.slot_kind == "twitch":
             self.badge_lbl.setText("Twitch")
             self.ico_lbl.setPixmap(render_icon("live", "#A855F7", 15).pixmap(15, 15))
@@ -219,7 +217,7 @@ class _WatchPartySubCard(QFrame):
         if not has_media:
             empty_msg = {
                 "youtube": "Sin video en YouTube",
-                "twitch": "Sin directo en Twitch / Kick",
+                "twitch": "Sin directo en Twitch",
                 "kick": "Sin directo en Kick",
                 "music": "Sin música sonando",
             }[self.slot_kind]
@@ -241,9 +239,10 @@ class _WatchPartySubCard(QFrame):
         author = str(self._state.get("author") or "")
         game = str(self._state.get("game_name") or "")
         self.title_lbl.setText(title)
-        if self.slot_kind in ("twitch", "kick"):
-            plat = "Kick" if self._state.get("kind") == "kick" else "Twitch"
-            sub = f"{author} · {game}" if game and author else (author or game or f"Directo en {plat}")
+        if self.slot_kind == "kick":
+            sub = f"{author} · {game}" if game and author else (author or game or "Directo en Kick")
+        elif self.slot_kind == "twitch":
+            sub = f"{author} · {game}" if game and author else (author or game or "Directo en Twitch")
         else:
             sub = author or ("YouTube" if self.slot_kind == "youtube" else "YT Music")
         self.sub_lbl.setText(sub)
@@ -263,7 +262,7 @@ class _WatchPartySubCard(QFrame):
         self.join_btn.setVisible(friend_online)
         if joined_this_deck:
             self.join_btn.setText("Salir de sala")
-        elif self.slot_kind == "twitch":
+        elif self.slot_kind in ("twitch", "kick"):
             self.join_btn.setText("Ver juntos")
         elif self.slot_kind == "music":
             self.join_btn.setText("Escuchar juntos")
@@ -277,7 +276,7 @@ class _WatchPartySubCard(QFrame):
     def refresh_live_time(self) -> None:
         if not self._state:
             return
-        if self.slot_kind == "twitch":
+        if self.slot_kind in ("twitch", "kick"):
             vc = int(self._state.get("viewer_count") or 0)
             paused = bool(self._state.get("paused"))
             if paused:
@@ -298,10 +297,12 @@ class _WatchPartySubCard(QFrame):
 
     def update_theme(self, palette: ThemePalette) -> None:
         self._palette = palette
-        ico_name = {"youtube": "video", "twitch": "live", "music": "music"}.get(
-            self.slot_kind, "video"
-        )
-        ico_color = palette.accent if self.slot_kind != "twitch" else "#A855F7"
+        ico_name, ico_color = {
+            "youtube": ("video", palette.accent),
+            "twitch": ("live", "#A855F7"),
+            "kick": ("kick", "#53FC18"),
+            "music": ("music", palette.accent),
+        }.get(self.slot_kind, ("video", palette.accent))
         self.ico_lbl.setPixmap(render_icon(ico_name, ico_color, 15).pixmap(15, 15))
         self.thumb_lbl.setStyleSheet(
             f"background-color: {palette.surface1}; color: {palette.text2}; "
@@ -310,7 +311,7 @@ class _WatchPartySubCard(QFrame):
 
 
 class _WatchPartyFriendCard(QFrame):
-    """Card expandible por amigo: muestra estado + resumen y al abrir revela YT / Twitch / Music."""
+    """Card expandible por amigo: muestra estado + resumen y al abrir revela grilla 2x2 (YT / Twitch / Kick / Music)."""
 
     toggle_expanded_requested = Signal(str, bool)
     join_requested = Signal(str, str)  # host_code, deck
@@ -405,7 +406,7 @@ class _WatchPartyFriendCard(QFrame):
         self.expand_btn = QPushButton()
         self.expand_btn.setObjectName("IconBtn")
         self.expand_btn.setFixedSize(28, 28)
-        self.expand_btn.setToolTip("Expandir actividades (YouTube / Twitch / YT Music)")
+        self.expand_btn.setToolTip("Expandir actividades (YouTube / Twitch / Kick / YT Music)")
         self.expand_btn.clicked.connect(self._on_header_clicked)
         hdr.addWidget(self.expand_btn)
 
@@ -417,12 +418,15 @@ class _WatchPartyFriendCard(QFrame):
         hdr.addWidget(self.remove_btn)
         root.addWidget(self.header_row)
 
-        # Cuerpo expandible con 3 sub-cards: YouTube | Twitch | YT Music
+        # Cuerpo expandible 2x2 con 4 sub-cards: YouTube | Twitch / Kick | YT Music
         self.subcards_box = QWidget()
         self.subcards_box.setObjectName("TransparentBox")
-        sc_lay = QHBoxLayout(self.subcards_box)
+        sc_lay = QGridLayout(self.subcards_box)
         sc_lay.setContentsMargins(0, 2, 0, 0)
-        sc_lay.setSpacing(10)
+        sc_lay.setHorizontalSpacing(10)
+        sc_lay.setVerticalSpacing(10)
+        sc_lay.setColumnStretch(0, 1)
+        sc_lay.setColumnStretch(1, 1)
 
         self.yt_sub = _WatchPartySubCard(
             slot_kind="youtube",
@@ -438,6 +442,13 @@ class _WatchPartyFriendCard(QFrame):
             palette=palette,
             thumb_cache=thumb_cache,
         )
+        self.kick_sub = _WatchPartySubCard(
+            slot_kind="kick",
+            deck="video",
+            title_badge="Kick",
+            palette=palette,
+            thumb_cache=thumb_cache,
+        )
         self.mus_sub = _WatchPartySubCard(
             slot_kind="music",
             deck="music",
@@ -448,11 +459,13 @@ class _WatchPartyFriendCard(QFrame):
 
         self.yt_sub.action_clicked.connect(lambda dk: self._handle_slot_action("youtube", dk))
         self.tw_sub.action_clicked.connect(lambda dk: self._handle_slot_action("twitch", dk))
+        self.kick_sub.action_clicked.connect(lambda dk: self._handle_slot_action("kick", dk))
         self.mus_sub.action_clicked.connect(lambda dk: self._handle_slot_action("music", dk))
 
-        sc_lay.addWidget(self.yt_sub, 1)
-        sc_lay.addWidget(self.tw_sub, 1)
-        sc_lay.addWidget(self.mus_sub, 1)
+        sc_lay.addWidget(self.yt_sub, 0, 0)
+        sc_lay.addWidget(self.tw_sub, 0, 1)
+        sc_lay.addWidget(self.kick_sub, 1, 0)
+        sc_lay.addWidget(self.mus_sub, 1, 1)
         root.addWidget(self.subcards_box)
 
         self._joined_video_host = joined_video_host
@@ -477,7 +490,8 @@ class _WatchPartyFriendCard(QFrame):
             return
         if self._joined_video_host == self.friend_code:
             vid = self._friend.get("video") or {}
-            cur_kind = "twitch" if vid.get("kind") in ("twitch", "kick") else "youtube"
+            raw_kind = str(vid.get("kind") or "youtube")
+            cur_kind = raw_kind if raw_kind in ("twitch", "kick") else "youtube"
             if cur_kind == slot_kind or not vid:
                 self.leave_requested.emit("video")
                 return
@@ -496,6 +510,7 @@ class _WatchPartyFriendCard(QFrame):
             return
         self.yt_sub.refresh_live_time()
         self.tw_sub.refresh_live_time()
+        self.kick_sub.refresh_live_time()
         self.mus_sub.refresh_live_time()
 
     def update_friend(
@@ -565,7 +580,6 @@ class _WatchPartyFriendCard(QFrame):
         is_yt = bool(has_vid and vid_kind not in ("twitch", "kick"))
         is_tw = bool(has_vid and vid_kind == "twitch")
         is_kick = bool(has_vid and vid_kind == "kick")
-        is_live_stream = is_tw or is_kick
         is_mus = bool(online and mus and (mus.get("video_id") or mus.get("title")))
 
         self.yt_pill.setVisible(is_yt)
@@ -602,8 +616,13 @@ class _WatchPartyFriendCard(QFrame):
         )
         self.tw_sub.set_data(
             friend_online=online,
-            state=vid if is_live_stream else None,
-            joined_this_deck=vid_joined and is_live_stream,
+            state=vid if is_tw else None,
+            joined_this_deck=vid_joined and is_tw,
+        )
+        self.kick_sub.set_data(
+            friend_online=online,
+            state=vid if is_kick else None,
+            joined_this_deck=vid_joined and is_kick,
         )
         self.mus_sub.set_data(
             friend_online=online,
@@ -617,12 +636,14 @@ class _WatchPartyFriendCard(QFrame):
             self.avatar_lbl.setPixmap(_rounded_pixmap(pix, 40, 40, 20))
         self.yt_sub.handle_thumb_ready(url, pix)
         self.tw_sub.handle_thumb_ready(url, pix)
+        self.kick_sub.handle_thumb_ready(url, pix)
         self.mus_sub.handle_thumb_ready(url, pix)
 
     def update_theme(self, palette: ThemePalette) -> None:
         self._palette = palette
         self.yt_sub.update_theme(palette)
         self.tw_sub.update_theme(palette)
+        self.kick_sub.update_theme(palette)
         self.mus_sub.update_theme(palette)
         self.set_expanded(self._expanded)
         self.update_friend(
@@ -864,7 +885,7 @@ class WatchPartyPanel(QWidget):
         self.empty_lbl = QLabel(
             "Todavía no agregaste socios a WatchParty.\n"
             "Comparte tu código o pega el de tu amigo arriba para ver en qué anda "
-            "(YouTube, Twitch o YT Music) y unirte al instante."
+            "(YouTube, Twitch, Kick o YT Music) y unirte al instante."
         )
         self.empty_lbl.setObjectName("MutedLabel")
         self.empty_lbl.setWordWrap(True)

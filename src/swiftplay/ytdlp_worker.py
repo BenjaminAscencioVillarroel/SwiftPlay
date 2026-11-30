@@ -379,6 +379,9 @@ def _should_retry_with_cookies(err_text: str) -> bool:
             "requested format is not available",
             "no video formats found",
             "http error 403",
+            "403",
+            "reloaded",
+            "sabr",
         )
     )
 
@@ -408,28 +411,30 @@ def _run_youtube_extraction_chain(
     cookiefile_ctx_fn: Callable[[], contextlib.AbstractContextManager[str | None]] = _cookiefile_context,
 ) -> dict[str, Any]:
     """Ejecuta la cadena de extracción YT preservando HD para video y ruta rápida android para audio."""
+    errors: list[Exception] = []
+
     if audio_only:
-        try:
-            return extract_fn(None, skip_js=True)
-        except Exception:
+        for step_kwargs in (
+            {"skip_js": True},
+            {"skip_js": True, "player_client": ["android"]},
+            {"skip_js": False},
+        ):
             try:
-                # Respaldo rápido android sin cookies ni solver JS (evita bot-check en música/audio).
-                return extract_fn(None, skip_js=True, player_client=["android"])
-            except Exception:
-                try:
-                    return extract_fn(None, skip_js=False)
-                except Exception as exc_no_ck:
-                    if retry_with_cookies_fn(str(exc_no_ck)):
-                        with cookiefile_ctx_fn() as ck:
-                            if ck is not None:
-                                try:
-                                    return extract_fn(ck, skip_js=False)
-                                except Exception:
-                                    raise exc_no_ck
-                    raise
+                return extract_fn(None, **step_kwargs)
+            except Exception as exc:
+                errors.append(exc)
+        if any(retry_with_cookies_fn(str(e)) for e in errors):
+            with cookiefile_ctx_fn() as ck:
+                if ck is not None:
+                    try:
+                        return extract_fn(ck, skip_js=False)
+                    except Exception as exc_ck:
+                        errors.append(exc_ck)
+        if errors:
+            raise errors[0]
+        raise RuntimeError("No se pudo resolver el audio de YouTube.")
 
     best_fallback: dict[str, Any] | None = None
-    primary_err: Exception | None = None
 
     def _accept(res: dict[str, Any]) -> bool:
         nonlocal best_fallback
@@ -438,42 +443,35 @@ def _run_youtube_extraction_chain(
             best_fallback = res
         return not _is_degraded_video_result(res, max_h)
 
-    try:
-        res = extract_fn(None, skip_js=True)
-        if _accept(res):
-            return res
-    except Exception as exc:
-        primary_err = exc
+    for skip_js in (True, False):
+        try:
+            res = extract_fn(None, skip_js=skip_js)
+            if _accept(res):
+                return res
+        except Exception as exc:
+            errors.append(exc)
 
-    try:
-        res = extract_fn(None, skip_js=False)
-        if _accept(res):
-            return res
-    except Exception as exc:
-        if primary_err is None:
-            primary_err = exc
-
-    if best_fallback is not None or retry_with_cookies_fn(str(primary_err or "")):
+    if best_fallback is not None or any(retry_with_cookies_fn(str(e)) for e in errors):
         with cookiefile_ctx_fn() as ck:
             if ck is not None:
                 try:
                     res = extract_fn(ck, skip_js=False)
                     if _accept(res):
                         return res
-                except Exception:
-                    pass
+                except Exception as exc_ck:
+                    errors.append(exc_ck)
 
     if best_fallback is None:
         try:
             # Último recurso si todo lo demás falló (puede quedar limitado a 360p).
             return extract_fn(None, skip_js=True, player_client=["android"])
-        except Exception:
-            pass
+        except Exception as exc_and:
+            errors.append(exc_and)
 
     if best_fallback is not None:
         return best_fallback
-    if primary_err is not None:
-        raise primary_err
+    if errors:
+        raise errors[0]
     raise RuntimeError("No se pudo resolver el stream de YouTube.")
 
 
@@ -488,7 +486,7 @@ def _handle_resolve_youtube(req: dict[str, Any]) -> dict[str, Any]:
     if audio_only:
         fmt = (
             "bestaudio[protocol*=m3u8]/"
-            "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best"
+            "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best"
         )
     else:
         min_hls_h = _min_hd_height_for_target(max_h)

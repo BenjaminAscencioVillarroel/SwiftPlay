@@ -1599,6 +1599,30 @@ class YouTubeService:
     _STREAM_CACHE_TTL = 1500.0
     _STREAM_CACHE_MAX = 6
 
+    @staticmethod
+    def _is_stream_url_expired(url: str, margin_sec: float = 120.0) -> bool:
+        """Detecta si una URL de googlevideo tiene parámetro `expire=` próximo a vencer."""
+        if not url:
+            return True
+        try:
+            from urllib.parse import parse_qs, urlparse
+
+            qs = parse_qs(urlparse(url).query)
+            raw_exp = (qs.get("expire") or qs.get("exp") or [""])[0]
+            if not raw_exp:
+                return False
+            exp_ts = float(raw_exp)
+            return exp_ts > 0.0 and (exp_ts - time.time()) <= margin_sec
+        except Exception:
+            return False
+
+    def _is_resolved_expired(self, stream: ResolvedStream) -> bool:
+        if self._is_stream_url_expired(stream.primary_url):
+            return True
+        if stream.audio_url and self._is_stream_url_expired(stream.audio_url):
+            return True
+        return False
+
     def _stream_key(
         self, video_id: str, audio_only: bool, quality: str
     ) -> tuple[str, bool, str]:
@@ -1607,8 +1631,8 @@ class YouTubeService:
     def _prune_expired_streams_locked(self, now: float) -> None:
         expired = [
             k
-            for k, (ts, _st) in self._stream_cache.items()
-            if (now - ts) >= self._STREAM_CACHE_TTL
+            for k, (ts, st) in self._stream_cache.items()
+            if (now - ts) >= self._STREAM_CACHE_TTL or self._is_resolved_expired(st)
         ]
         for k in expired:
             self._stream_cache.pop(k, None)
@@ -1631,7 +1655,7 @@ class YouTubeService:
             entry = self._stream_cache.get(key)
             if entry is None:
                 return False
-            if (time.monotonic() - entry[0]) < self._STREAM_CACHE_TTL:
+            if (time.monotonic() - entry[0]) < self._STREAM_CACHE_TTL and not self._is_resolved_expired(entry[1]):
                 return True
             self._stream_cache.pop(key, None)
             return False
@@ -1664,7 +1688,7 @@ class YouTubeService:
                 cached = self._stream_cache.get(key)
                 if cached is not None:
                     ts, stream = cached
-                    if (time.monotonic() - ts) < self._STREAM_CACHE_TTL:
+                    if (time.monotonic() - ts) < self._STREAM_CACHE_TTL and not self._is_resolved_expired(stream):
                         self._stream_cache.move_to_end(key)
                         return stream
                     self._stream_cache.pop(key, None)

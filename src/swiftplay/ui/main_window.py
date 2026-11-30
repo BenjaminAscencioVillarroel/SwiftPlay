@@ -412,13 +412,16 @@ class MainWindow(QMainWindow):
         # Descarga automática de libmpv en reposo para mantener RAM mínima
         self._video_idle_unload_timer = QTimer(self)
         self._video_idle_unload_timer.setSingleShot(True)
-        self._video_idle_unload_timer.setInterval(20_000)
+        self._video_idle_unload_timer.setInterval(60_000)
         self._video_idle_unload_timer.timeout.connect(self._unload_idle_video_player)
 
         self._music_idle_unload_timer = QTimer(self)
         self._music_idle_unload_timer.setSingleShot(True)
-        self._music_idle_unload_timer.setInterval(45_000)
+        self._music_idle_unload_timer.setInterval(120_000)
         self._music_idle_unload_timer.timeout.connect(self._unload_idle_music_player)
+
+        self._video_error_recover_id: tuple[str, float] = ("", 0.0)
+        self._music_error_recover_id: tuple[str, float] = ("", 0.0)
 
         self._sidebar_hiding = False
         self._bottom_bar_hiding = False
@@ -1988,7 +1991,7 @@ class MainWindow(QMainWindow):
         vp.paused_changed.connect(self._on_video_paused_changed)
         vp.buffering_changed.connect(self._on_video_buffering_changed)
         vp.track_ended.connect(self._on_video_ended)
-        vp.error_occurred.connect(lambda m: self.show_toast(m))
+        vp.error_occurred.connect(self._on_video_player_error)
         vp.vo_error_detected.connect(self._on_video_vo_error)
         vp.wheel_scrolled.connect(self._on_video_wheel_volume)
         vp.mouse_moved.connect(self._on_video_mouse_moved)
@@ -2001,7 +2004,7 @@ class MainWindow(QMainWindow):
         mp.duration_changed.connect(self._on_music_dur_changed)
         mp.paused_changed.connect(self._on_music_paused_changed)
         mp.track_ended.connect(self._on_music_ended)
-        mp.error_occurred.connect(lambda m: self.show_toast(m))
+        mp.error_occurred.connect(self._on_music_player_error)
 
     def _connect_video_panel_signals(self) -> None:
         p = self.video_panel
@@ -3526,11 +3529,11 @@ class MainWindow(QMainWindow):
                 self.thumb_cache.trim(12)
                 QPixmapCache.clear()
                 if self._video_paused and self.video_player.is_loaded:
-                    self._video_idle_unload_timer.start(90_000)
+                    self._video_idle_unload_timer.start(180_000)
                 else:
                     self._video_idle_unload_timer.stop()
             elif self._video_paused and self.video_player.is_loaded:
-                self._video_idle_unload_timer.start(20_000)
+                self._video_idle_unload_timer.start(60_000)
 
             self.top_bar.setVisible(
                 not self._is_fullscreen
@@ -3615,6 +3618,11 @@ class MainWindow(QMainWindow):
                 self._sync_watchparty_chat_panel()
                 self.watchparty_svc.request_refresh()
                 active_chat = self.watchparty_chat_panel.active_chat_code
+                if active_chat:
+                    self.watchparty_chat_panel.sync_missing_messages(
+                        active_chat,
+                        self.db.list_watchparty_dm_messages(active_chat, limit=100),
+                    )
                 if active_chat and self._wp_unread_by_code.pop(active_chat, 0) > 0:
                     self._refresh_watchparty_unread_ui()
                 self._sync_active_wp_chat_status()
@@ -6565,12 +6573,44 @@ class MainWindow(QMainWindow):
         else:
             self.video_panel.set_status("Directo finalizado o desconectado")
         if self.video_player.is_loaded:
-            self._video_idle_unload_timer.start(20_000)
+            self._video_idle_unload_timer.start(60_000)
         self.video_panel.set_paused(True)
         self.fs_overlay.set_paused(True)
         self._sync_bottom_bar()
         self._sync_mini_bar()
         self._notify_wp_local_event("video", "pause", paused_override=True, broadcast_sync=False)
+
+    def _on_video_player_error(self, msg: str) -> None:
+        item = self._video_item
+        if item is not None and item.video_id and self._video_resolving_id is None:
+            now_m = time.monotonic()
+            prev_id, prev_ts = self._video_error_recover_id
+            key_id = f"{item.kind}:{item.video_id}"
+            if prev_id != key_id or (now_m - prev_ts) >= 45.0:
+                self._video_error_recover_id = (key_id, now_m)
+                self.show_toast("Reconectando reproducción...")
+                if item.kind == "twitch":
+                    self.play_twitch_stream(item)
+                elif item.kind == "kick":
+                    self.play_kick_stream(item)
+                else:
+                    self.yt.invalidate_stream_cache(item.video_id)
+                    self.play_video(item, start_pos=self._video_pos, force_fresh=True)
+                return
+        self.show_toast(msg)
+
+    def _on_music_player_error(self, msg: str) -> None:
+        item = self._music_item
+        if item is not None and item.video_id and self._music_resolving_id is None:
+            now_m = time.monotonic()
+            prev_id, prev_ts = self._music_error_recover_id
+            if prev_id != item.video_id or (now_m - prev_ts) >= 45.0:
+                self._music_error_recover_id = (item.video_id, now_m)
+                self.show_toast("Reconectando canción...")
+                self.yt.invalidate_stream_cache(item.video_id)
+                self._play_music_item(item, start_pos=self._music_pos)
+                return
+        self.show_toast(msg)
 
 
     def _on_music_ended(self) -> None:
@@ -6654,9 +6694,9 @@ class MainWindow(QMainWindow):
                 self.persist_session_state(force=True)
             if self.video_player.is_loaded:
                 self._video_idle_unload_timer.start(
-                    90_000
+                    180_000
                     if self.stack.currentIndex() == self.PAGE_VIDEO_PLAYER
-                    else 20_000
+                    else 60_000
                 )
         self._sync_bottom_bar()
         self._sync_mini_bar()
@@ -7179,7 +7219,7 @@ class MainWindow(QMainWindow):
         self.db.save_watchparty_dm_message(from_code, msg)
 
         if hasattr(self, "watchparty_chat_panel"):
-            if self.watchparty_chat_panel.is_viewing_chat(from_code):
+            if self.watchparty_chat_panel.has_open_chat(from_code):
                 self.watchparty_chat_panel.append_chat_message(from_code, msg)
             self.watchparty_chat_panel.set_previews(self.db.get_watchparty_dm_previews())
 
@@ -8131,6 +8171,8 @@ class MainWindow(QMainWindow):
             should_seek = False
             if action == "seek":
                 should_seek = drift >= 0.8
+            elif reason == "join":
+                should_seek = (not is_buf) and drift >= 5.0 and (now_m - last_seek) >= 8.0
             elif action == "presence":
                 should_seek = (not is_buf) and drift > 6.0 and (now_m - last_seek) >= 8.0
             else:

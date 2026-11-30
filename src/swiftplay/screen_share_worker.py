@@ -25,9 +25,9 @@ import time
 from typing import Any, Callable
 
 _QUALITY_PRESETS: dict[str, tuple[int, int, str, str, str]] = {
-    "480p": (854, 480, "1500k", "2200k", "1100k"),
-    "720p": (1280, 720, "3000k", "4200k", "2100k"),
-    "1080p": (1920, 1080, "4500k", "6500k", "3200k"),
+    "480p": (854, 480, "1200k", "1700k", "900k"),
+    "720p": (1280, 720, "2200k", "3000k", "1600k"),
+    "1080p": (1920, 1080, "3400k", "4600k", "2400k"),
 }
 
 
@@ -765,7 +765,9 @@ class WasapiLoopbackCapture:
             dev_pos = ctypes.c_uint64(0)
             qpc_pos = ctypes.c_uint64(0)
             next_tick = time.monotonic() + tick_s
-            last_real_ts = time.monotonic()
+            stream_start_ts = time.monotonic()
+            total_frames_fed = 0
+            last_real_ts = stream_start_ts
             silence_start_ts = 0.0
             silence_sent_frames = 0
 
@@ -836,6 +838,7 @@ class WasapiLoopbackCapture:
                     now_post = time.monotonic()
                     if frames_this_tick > 0:
                         payload = b"".join(chunks)
+                        total_frames_fed += frames_this_tick
                         last_real_ts = now_post
                         silence_start_ts = 0.0
                         silence_sent_frames = 0
@@ -849,6 +852,12 @@ class WasapiLoopbackCapture:
                         )
                         if pad_frames <= 0:
                             continue
+                        # Compensar deriva acumulada por micro-silencios respecto al reloj real
+                        want_total = int(round((now_post - stream_start_ts) * sr))
+                        drift_frames = want_total - total_frames_fed
+                        if drift_frames > pad_frames:
+                            pad_frames = min(drift_frames, max(pad_frames, int(sr * 0.08)))
+                        total_frames_fed += pad_frames
                         payload = (
                             silence_tick
                             if pad_frames * bpf == len(silence_tick)
@@ -1025,7 +1034,7 @@ def build_ffmpeg_command(
     synthetic_audio: bool = False,
 ) -> list[str]:
     w, h, _br, _max_br, _buf_sz = _QUALITY_PRESETS.get(quality, _QUALITY_PRESETS["720p"])
-    threads = "2" if encoder == "libx264" else "1"
+    threads = "0" if encoder == "libx264" else "1"
     pix_fmt = "nv12" if encoder in ("h264_nvenc", "h264_amf", "h264_qsv") else "yuv420p"
     cmd: list[str] = [str(ffmpeg_path), "-hide_banner", "-loglevel", "warning", "-threads", threads]
     kind = str(source.get("kind") or "monitor")
@@ -1155,6 +1164,7 @@ def build_ffmpeg_command(
 
     if vf:
         cmd += ["-vf", vf]
+    cmd += ["-fps_mode", "cfr", "-r", str(fps)]
     cmd += _encoder_args(encoder, quality, fps)
     if has_audio:
         cmd += ["-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "48000"]
@@ -1660,17 +1670,30 @@ class ScreenShareRelay:
         if self.splitter.init_segment is not None and not self.init_ready.is_set():
             self.init_ready.set()
         self._bytes_window += len(frag)
-        for q_set in (self._ws_queues, self._http_queues):
-            for q in list(q_set):
-                if q.full():
+        for q in list(self._ws_queues):
+            if q.full():
+                # Saltar a frame keyframe reciente sin romper continuidad de segmentos en el reproductor
+                while q.qsize() > 1:
                     try:
                         q.get_nowait()
                     except asyncio.QueueEmpty:
-                        pass
-                try:
-                    q.put_nowait(frag)
-                except asyncio.QueueFull:
-                    pass
+                        break
+            try:
+                q.put_nowait(frag)
+            except asyncio.QueueFull:
+                pass
+        for q in list(self._http_queues):
+            if q.full():
+                # Evitar descartes unitarios intermedios que rompen DTS/PTS en libmpv
+                while not q.empty():
+                    try:
+                        q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+            try:
+                q.put_nowait(frag)
+            except asyncio.QueueFull:
+                pass
         now = time.monotonic()
         if (now - self._last_stats_ts) >= 2.0:
             elapsed = max(0.5, now - self._last_stats_ts)
@@ -1757,7 +1780,7 @@ class ScreenShareRelay:
             await ws.close()
             return ws
 
-        q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=16)
+        q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=48)
         self._ws_queues.add(q)
         self._emit_viewer_stats()
 
@@ -1873,7 +1896,7 @@ class ScreenShareRelay:
         )
         await resp.prepare(request)
 
-        q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=16)
+        q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=48)
         self._http_queues.add(q)
         self._emit_viewer_stats()
         try:
@@ -2116,51 +2139,59 @@ class ScreenShareWorkerApp:
 
     async def _start_cloudflared(self, cloudflared_path: Path, port: int) -> str:
         flags = _no_window_creationflags()
-        proc = subprocess.Popen(
-            [
-                str(cloudflared_path),
-                "tunnel",
-                "--url",
-                f"http://127.0.0.1:{port}",
-                "--no-autoupdate",
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=flags,
-        )
-        _assign_child_job(proc)
-        self._tunnel_proc = proc
+        last_exc: Exception | None = None
+        for extra_args, timeout_s in ((["--protocol", "http2"], 14.0), ([], 16.0)):
+            proc = subprocess.Popen(
+                [
+                    str(cloudflared_path),
+                    "tunnel",
+                    "--url",
+                    f"http://127.0.0.1:{port}",
+                    *extra_args,
+                    "--no-autoupdate",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=flags,
+            )
+            _assign_child_job(proc)
+            self._tunnel_proc = proc
 
-        loop = asyncio.get_running_loop()
-        found_url: asyncio.Future[str] = loop.create_future()
-        tail: list[str] = []
+            loop = asyncio.get_running_loop()
+            found_url: asyncio.Future[str] = loop.create_future()
+            tail: list[str] = []
 
-        def _reader() -> None:
-            if proc.stdout is None:
-                return
-            for line in proc.stdout:
-                if found_url.done():
-                    continue
-                txt = line.strip()
-                if txt:
-                    tail.append(txt)
-                    if len(tail) > 12:
-                        tail.pop(0)
-                m = _CLOUDFLARED_URL_RE.search(txt)
-                if m and not found_url.done():
-                    loop.call_soon_threadsafe(found_url.set_result, m.group(0).rstrip("/"))
+            def _reader(p: Any = proc, fu: asyncio.Future[str] = found_url, tl: list[str] = tail) -> None:
+                if p.stdout is None:
+                    return
+                for line in p.stdout:
+                    if fu.done():
+                        continue
+                    txt = line.strip()
+                    if txt:
+                        tl.append(txt)
+                        if len(tl) > 12:
+                            tl.pop(0)
+                    m = _CLOUDFLARED_URL_RE.search(txt)
+                    if m and not fu.done():
+                        loop.call_soon_threadsafe(fu.set_result, m.group(0).rstrip("/"))
 
-        t = threading.Thread(target=_reader, daemon=True, name="cloudflared-reader")
-        t.start()
-        try:
-            return await asyncio.wait_for(found_url, timeout=18.0)
-        except asyncio.TimeoutError as exc:
-            msg = tail[-1] if tail else "cloudflared no devolvió URL a tiempo."
-            raise RuntimeError(f"No se pudo abrir el túnel temporal: {msg}") from exc
+            t = threading.Thread(target=_reader, daemon=True, name="cloudflared-reader")
+            t.start()
+            try:
+                return await asyncio.wait_for(found_url, timeout=timeout_s)
+            except asyncio.TimeoutError as exc:
+                msg = tail[-1] if tail else "cloudflared no devolvió URL a tiempo."
+                last_exc = RuntimeError(f"No se pudo abrir el túnel temporal: {msg}")
+                if self._tunnel_proc is proc:
+                    self._tunnel_proc = None
+                self._terminate_proc(proc, close_stdin=False)
+        assert last_exc is not None
+        raise last_exc
 
     async def _resolve_source_dict(self, source_id: str, title: str) -> tuple[dict[str, Any], str]:
         if source_id == "synthetic":

@@ -2173,7 +2173,7 @@ def test_gui_and_libmpv_smoke(
                     win.db.add_kick_favorite(kick_demo)
                 win._render_kick_cards([])
 
-            # Verificar WatchParty GUI: card persona expandible -> 3 subcards (YT / Twitch / Music) y anti-eco
+            # Verificar WatchParty GUI: card persona expandible -> grilla 2x2 de 4 subcards (YT / Twitch / Kick / Music) y anti-eco
             win.watchparty_svc.stop()
             win._switch_page(win.PAGE_WATCHPARTY)
             app.processEvents()
@@ -2205,6 +2205,22 @@ def test_gui_and_libmpv_smoke(
                     },
                 },
                 {"code": "SOCIO-2222", "name": "SocioAFK", "status": "idle", "video": None, "music": None},
+                {
+                    "code": "KICK-4444",
+                    "name": "KickSocio",
+                    "status": "active",
+                    "share_enabled": True,
+                    "video": {
+                        "video_id": "kick_slug",
+                        "title": "Directo Demo Kick",
+                        "author": "StreamerKick",
+                        "kind": "kick",
+                        "is_live": True,
+                        "viewer_count": 1234,
+                        "paused": False,
+                    },
+                    "music": None,
+                },
                 {"code": "OFF-3333", "name": "Offline", "status": "offline", "video": None, "music": None},
             ]
             wp_pnl.set_friends_data(demo_friends)
@@ -2214,11 +2230,25 @@ def test_gui_and_libmpv_smoke(
             assert finz_card.subcards_box.isHidden(), "Al iniciar la card de persona debe estar colapsada"
             finz_card._on_header_clicked()
             app.processEvents()
-            assert not finz_card.subcards_box.isHidden(), "Al clickear debe expandir las 3 sub-cards"
-            assert finz_card.yt_sub.slot_kind == "youtube" and finz_card.tw_sub.slot_kind == "twitch" and finz_card.mus_sub.slot_kind == "music"
+            assert not finz_card.subcards_box.isHidden(), "Al clickear debe expandir la grilla 2x2"
+            from PySide6.QtWidgets import QGridLayout as _QGridLayout
+            assert isinstance(finz_card.subcards_box.layout(), _QGridLayout)
+            assert finz_card.subcards_box.layout().rowCount() == 2 and finz_card.subcards_box.layout().columnCount() == 2
+            assert (
+                finz_card.yt_sub.slot_kind == "youtube"
+                and finz_card.tw_sub.slot_kind == "twitch"
+                and finz_card.kick_sub.slot_kind == "kick"
+                and finz_card.mus_sub.slot_kind == "music"
+            )
             assert "Sin video en YouTube" in finz_card.yt_sub.title_lbl.text()
             assert "Directo Demo Twitch" in finz_card.tw_sub.title_lbl.text()
+            assert "Sin directo en Kick" in finz_card.kick_sub.title_lbl.text()
             assert "Synthwave Theme" in finz_card.mus_sub.title_lbl.text()
+            kick_card = wp_pnl._cards.get("KICK-4444")
+            assert kick_card is not None
+            assert "Directo Demo Kick" in kick_card.kick_sub.title_lbl.text()
+            assert "1.234" in kick_card.kick_sub.time_lbl.text()
+            assert "Sin directo en Twitch" in kick_card.tw_sub.title_lbl.text()
 
             # Verificar separación de Chats privados en PAGE_WATCHPARTY_CHAT (solo amigos agregados en WatchParty)
             assert not hasattr(wp_pnl, "chat_card"), "WatchPartyPanel debe quedar limpio sin chat incrustado"
@@ -2267,6 +2297,29 @@ def test_gui_and_libmpv_smoke(
                 assert chat_pnl._chat_msgs_lay.count() >= 3  # empty_lbl + bubble + stretch
                 assert list(chat_pnl._rows.keys()) == ["FINZ-1111"]
 
+                # Mensaje entrante con el chat abierto pero usuario en otra pestaña debe insertarse en vivo sin actualizar manual
+                win._switch_page(win.PAGE_VIDEO_SEARCH)
+                app.processEvents()
+                assert chat_pnl.has_open_chat("FINZ-1111") and not chat_pnl.is_viewing_chat("FINZ-1111")
+                prev_bubble_count = chat_pnl._chat_msgs_lay.count()
+                win._on_watchparty_dm_received(
+                    {
+                        "id": "ui_wp_dm_bg",
+                        "from_code": "FINZ-1111",
+                        "from_name": "Finz",
+                        "to_code": win.cfg.watchparty_code,
+                        "text": "Mensaje en segundo plano",
+                        "ts": 1700000001.0,
+                    }
+                )
+                app.processEvents()
+                assert chat_pnl._chat_msgs_lay.count() == prev_bubble_count + 1
+                assert "ui_wp_dm_bg" in chat_pnl._chat_rendered_ids
+                assert chat_pnl.sync_missing_messages("FINZ-1111", win.db.list_watchparty_dm_messages("FINZ-1111")) == 0
+                win._switch_page(win.PAGE_WATCHPARTY_CHAT)
+                app.processEvents()
+                assert chat_pnl.is_viewing_chat("FINZ-1111")
+
                 # Banner de advertencia cuando el Worker remoto está desactualizado
                 chat_pnl.set_connection_state("connected", "", server_supports_dm=False)
                 app.processEvents()
@@ -2298,6 +2351,7 @@ def test_gui_and_libmpv_smoke(
                     hist_dm = win.db.list_watchparty_dm_messages("FINZ-1111")
                     assert [m["content"] for m in hist_dm] == [
                         "Pon el torneo en Twitch!",
+                        "Mensaje en segundo plano",
                         "Voy abriendo el directo",
                     ]
 
@@ -2751,14 +2805,15 @@ def test_gui_and_libmpv_smoke(
                     h_vod = fake_handles[-1]
                     assert h_vod._kwargs["cache_secs"] >= 15
                     assert h_vod._kwargs["cache_pause_initial"] == "no"
-                    assert "http_persistent=1" in str(h_vod._kwargs["demuxer_lavf_o"])
+                    assert "reconnect_on_network_error=1" in str(h_vod._kwargs["demuxer_lavf_o"])
                     assert "reconnect_at_eof" not in str(h_vod._kwargs["demuxer_lavf_o"])
                     assert h_vod["cache"] == "yes" and float(h_vod["cache-secs"]) >= 15.0
                     assert h_vod["cache-pause-initial"] == "no"
-                    assert h_vod["demuxer-max-bytes"] == "24MiB" and h_vod.pause is True
+                    assert h_vod["demuxer-max-bytes"] == "32MiB" and h_vod["demuxer-max-back-bytes"] == "16MiB"
+                    assert h_vod["hr-seek"] == "yes" and h_vod.pause is True
                     mp_vod.play_stream("http://127.0.0.1/ss.mp4", is_live=True, low_latency=True)
                     h_ll = fake_handles[-1]
-                    assert h_ll["cache"] == "no" and h_ll["hwdec"] == "no"
+                    assert h_ll["cache"] == "yes" and h_ll["hwdec"] == "auto-safe"
 
                     # Overlay flotante debe ignorar re-renders idénticos (_last_render_key)
                     win.discord_overlay.update_state(
@@ -4596,6 +4651,28 @@ def test_discord_voice_bridge() -> None:
     assert _res_aud["primary_url"] == "https://ex/audio.m4a"
     assert _aud_calls == [(True, None), (True, ["android"])]
 
+    # Error genérico en paso 1 NO debe ocultar un 403/Sign-in del paso 2 para activar cookies
+    import contextlib as _ctxlib
+    _ck_calls: list[tuple[bool, bool, list[str] | None]] = []
+
+    def _mock_step2_cookie_retry(cookiefile, *, skip_js=False, player_client=None):
+        _ck_calls.append((cookiefile is not None, skip_js, player_client))
+        if cookiefile is not None:
+            return {"primary_url": "https://ex/1080_ck.m3u8", "resolved_height": 1080}
+        if skip_js:
+            raise RuntimeError("generic timeout without js")
+        raise RuntimeError("HTTP Error 403: Forbidden")
+
+    with _ctxlib.redirect_stdout(None):
+        _res_ck = _run_youtube_extraction_chain(
+            _mock_step2_cookie_retry,
+            audio_only=False,
+            max_h=1080,
+            cookiefile_ctx_fn=lambda: _ctxlib.nullcontext("dummy_cookies.txt"),
+        )
+    assert _res_ck["resolved_height"] == 1080
+    assert (True, False, None) in _ck_calls, f"Debe reintentar con cookies ante error en paso 2: {_ck_calls}"
+
     mixer.clear()
 
     # Modo ensordecer
@@ -5173,11 +5250,16 @@ try:
         vad_threshold=0,
         noise_suppression="off",
     )
+    from swiftplay.discord_worker import _PORTAUDIO_LOCK as _dw_pa_lock
+    assert _dw_pa_lock is not None
     eng_test.start()
+    eng_test._starting = True
+    assert eng_test.check_and_recover_streams(now=99.0) == (False, False), "No debe tocar PortAudio mientras _starting=True"
+    eng_test._starting = False
     eng_test._in_opened_at = 10.0
     eng_test._out_opened_at = 10.0
-    assert eng_test.check_and_recover_streams(now=10.5) == (False, False)
-    rec_in, rec_out = eng_test.check_and_recover_streams(now=11.5)
+    assert eng_test.check_and_recover_streams(now=11.5) == (False, False)
+    rec_in, rec_out = eng_test.check_and_recover_streams(now=12.6)
     assert rec_in is True and rec_out is True, f"Debe recuperar streams sin callbacks: {(rec_in, rec_out)}"
     assert 0.02 in _FakeLatencyLog, f"AudioEngine debe intentar abrir con latency=0.02 (30ms WASAPI): {_FakeLatencyLog}"
     assert eng_test._in_candidate_skip == 1 and eng_test._out_candidate_skip == 1
@@ -5562,7 +5644,12 @@ cmd_gdi_x264 = build_ffmpeg_command(
     capture_backend="gdigrab",
 )
 assert "format=yuv420p" in " ".join(cmd_gdi_x264)
-assert cmd_gdi_x264[cmd_gdi_x264.index("-threads") + 1] == "2"
+assert cmd_gdi_x264[cmd_gdi_x264.index("-threads") + 1] == "0"
+import inspect as _probe_insp
+from swiftplay.screen_share_worker import ScreenShareWorkerApp as _SSWorkerApp
+from swiftplay.player import MediaPlayer as _MpCls
+assert "--protocol" in _probe_insp.getsource(_SSWorkerApp._start_cloudflared) and "http2" in _probe_insp.getsource(_SSWorkerApp._start_cloudflared)
+assert 'player["cache"] = "yes"' in _probe_insp.getsource(_MpCls.play_stream) and 'player["hwdec"] = "auto-safe"' in _probe_insp.getsource(_MpCls.play_stream)
 # Probar pipe:0 real de audio f32le + testsrc con -frames:v 8 antes de '-f mp4'
 cmd_short = cmd_audio[:-7] + ["-frames:v", "8", "-shortest"] + cmd_audio[-7:]
 res_a = subprocess.run(cmd_short, input=b"\\x00" * (48000 * 8), capture_output=True, timeout=10)

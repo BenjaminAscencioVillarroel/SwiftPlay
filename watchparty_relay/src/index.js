@@ -339,6 +339,34 @@ export class WatchPartyHub {
     }
   }
 
+  async _flushInbox(ws, code) {
+    const inboxKey = `inbox:${code}`;
+    const pendingInbox = await this.ctx.storage.get(inboxKey);
+    if (!Array.isArray(pendingInbox) || pendingInbox.length === 0) {
+      return;
+    }
+    await this.ctx.storage.delete(inboxKey);
+    for (const item of pendingInbox) {
+      if (item && typeof item === "object") {
+        const outItem = { ...item };
+        if (outItem.attachment && outItem.attachment._stored_file && outItem.id) {
+          const fileKey = `inbox_file:${code}:${outItem.id}`;
+          const b64 = await this.ctx.storage.get(fileKey);
+          await this.ctx.storage.delete(fileKey);
+          const attCopy = { ...outItem.attachment };
+          delete attCopy._stored_file;
+          if (typeof b64 === "string" && b64.length > 0) {
+            attCopy.data_b64 = b64;
+            outItem.attachment = attCopy;
+          } else {
+            outItem.attachment = null;
+          }
+        }
+        this._send(ws, { type: "dm_message", message: outItem });
+      }
+    }
+  }
+
   _bumpRev(hostCode, deck) {
     const key = this._roomKey(hostCode, deck);
     const next = (this._roomRev.get(key) || 0) + 1;
@@ -531,31 +559,7 @@ export class WatchPartyHub {
         friends: await this._buildFriendsSnapshot(att.friends),
       });
       await this._broadcastFriendState(att.code);
-
-      const inboxKey = `inbox:${att.code}`;
-      const pendingInbox = await this.ctx.storage.get(inboxKey);
-      if (Array.isArray(pendingInbox) && pendingInbox.length > 0) {
-        await this.ctx.storage.delete(inboxKey);
-        for (const item of pendingInbox) {
-          if (item && typeof item === "object") {
-            const outItem = { ...item };
-            if (outItem.attachment && outItem.attachment._stored_file && outItem.id) {
-              const fileKey = `inbox_file:${att.code}:${outItem.id}`;
-              const b64 = await this.ctx.storage.get(fileKey);
-              await this.ctx.storage.delete(fileKey);
-              const attCopy = { ...outItem.attachment };
-              delete attCopy._stored_file;
-              if (typeof b64 === "string" && b64.length > 0) {
-                attCopy.data_b64 = b64;
-                outItem.attachment = attCopy;
-              } else {
-                outItem.attachment = null;
-              }
-            }
-            this._send(ws, { type: "dm_message", message: outItem });
-          }
-        }
-      }
+      await this._flushInbox(ws, att.code);
       return;
     }
 
@@ -570,6 +574,7 @@ export class WatchPartyHub {
         type: "friends_snapshot",
         friends: await this._buildFriendsSnapshot(att.friends),
       });
+      await this._flushInbox(ws, att.code);
       return;
     }
 
@@ -579,6 +584,7 @@ export class WatchPartyHub {
         type: "friends_snapshot",
         friends: await this._buildFriendsSnapshot(att.friends),
       });
+      await this._flushInbox(ws, att.code);
       return;
     }
 
@@ -847,8 +853,13 @@ export class WatchPartyHub {
       }
 
       const targetWs = this._socketsByCode.get(to);
+      const targetAtt = targetWs ? this._getAttachment(targetWs) : null;
+      const targetAlive =
+        Boolean(targetWs) &&
+        (targetWs.readyState === undefined || targetWs.readyState === 1) &&
+        (!targetAtt || !targetAtt.last_seen_ms || Date.now() - Number(targetAtt.last_seen_ms) <= STALE_SOCKET_MS);
       let delivered = false;
-      if (targetWs && (targetWs.readyState === undefined || targetWs.readyState === 1)) {
+      if (targetAlive) {
         delivered = this._send(targetWs, { type: "dm_message", message: dmPayload });
       }
       if (!delivered) {

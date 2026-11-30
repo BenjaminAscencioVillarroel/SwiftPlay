@@ -18,7 +18,7 @@ from typing import Any
 from PySide6.QtCore import QObject, Signal
 
 from swiftplay.config import AppConfig
-from swiftplay.paths import APP_ROOT
+from swiftplay.paths import APP_ROOT, LOGS_DIR
 from swiftplay.windows_os import assign_process_to_child_job, resolve_worker_python_and_env
 
 _ACTIVE_SERVICES: weakref.WeakSet[DiscordService] = weakref.WeakSet()
@@ -74,6 +74,7 @@ class DiscordService(QObject):
         super().__init__(parent)
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
+        self._stderr_fh: Any = None
         self._reader_thread: threading.Thread | None = None
         self._closed = False
         self._req_seq = 0
@@ -141,11 +142,28 @@ class DiscordService(QObject):
                 return self._proc
             worker_exe, worker_env = resolve_worker_python_and_env(APP_ROOT)
             cmd = [worker_exe, "-u", "-m", "swiftplay.discord_worker"]
+            stderr_target: Any = subprocess.DEVNULL
+            if self._stderr_fh is not None:
+                try:
+                    self._stderr_fh.close()
+                except Exception:
+                    pass
+                self._stderr_fh = None
+            try:
+                LOGS_DIR.mkdir(parents=True, exist_ok=True)
+                stderr_path = LOGS_DIR / "discord_worker_stderr.log"
+                if stderr_path.exists() and stderr_path.stat().st_size > 150_000:
+                    tail = stderr_path.read_text(encoding="utf-8", errors="replace").splitlines()[-300:]
+                    stderr_path.write_text("\n".join(tail) + "\n", encoding="utf-8")
+                self._stderr_fh = open(stderr_path, "a", encoding="utf-8", errors="replace")
+                stderr_target = self._stderr_fh
+            except Exception:
+                stderr_target = subprocess.DEVNULL
             proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
+                stderr=stderr_target,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
@@ -202,6 +220,12 @@ class DiscordService(QObject):
                 if self._proc is proc:
                     self._proc = None
                     reset_needed = True
+                if self._stderr_fh is not None:
+                    try:
+                        self._stderr_fh.close()
+                    except Exception:
+                        pass
+                    self._stderr_fh = None
             if reset_needed and not self._closed:
                 self._state = "disconnected"
                 self._bot_name = ""
@@ -531,6 +555,12 @@ class DiscordService(QObject):
         with self._lock:
             proc = self._proc
             self._proc = None
+            if self._stderr_fh is not None:
+                try:
+                    self._stderr_fh.close()
+                except Exception:
+                    pass
+                self._stderr_fh = None
         if proc is not None:
             try:
                 if proc.poll() is None and proc.stdin is not None:

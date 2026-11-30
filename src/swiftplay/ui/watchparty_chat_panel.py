@@ -535,9 +535,12 @@ class WatchPartyChatPanel(QWidget):
     def active_chat_code(self) -> str:
         return self._active_chat_code
 
-    def is_viewing_chat(self, friend_code: str) -> bool:
+    def has_open_chat(self, friend_code: str) -> bool:
         fc = str(friend_code or "").strip().upper()
-        return bool(fc and self.chat_content_box.isVisible() and self._active_chat_code == fc)
+        return bool(fc and not self.chat_content_box.isHidden() and self._active_chat_code == fc)
+
+    def is_viewing_chat(self, friend_code: str) -> bool:
+        return bool(self.has_open_chat(friend_code) and self.isVisible())
 
     def _on_thumb_ready(self, key: str, pix: QPixmap) -> None:
         for row in self._rows.values():
@@ -960,11 +963,33 @@ class WatchPartyChatPanel(QWidget):
         delivery_status: str = "",
     ) -> None:
         fc = str(friend_code or "").strip().upper()
-        if not fc or fc != self._active_chat_code or not self.chat_content_box.isVisible():
+        if not fc or not self.has_open_chat(fc):
             return
         self._insert_chat_bubble(msg, delivery_status=delivery_status)
         self.chat_empty_lbl.setVisible(len(self._chat_rendered_ids) == 0)
         QTimer.singleShot(0, self._scroll_chat_to_bottom)
+
+    def sync_missing_messages(
+        self,
+        friend_code: str,
+        messages: list[dict[str, Any]],
+    ) -> int:
+        fc = str(friend_code or "").strip().upper()
+        if not fc or not self.has_open_chat(fc):
+            return 0
+        added = 0
+        for m in messages or []:
+            if not isinstance(m, dict):
+                continue
+            mid = str(m.get("id") or "").strip()
+            if mid and mid in self._chat_rendered_ids:
+                continue
+            self._insert_chat_bubble(m)
+            added += 1
+        if added > 0:
+            self.chat_empty_lbl.setVisible(len(self._chat_rendered_ids) == 0)
+            QTimer.singleShot(0, self._scroll_chat_to_bottom)
+        return added
 
     def update_message_status(
         self, msg_id: str, status_text: str, *, is_error: bool = False

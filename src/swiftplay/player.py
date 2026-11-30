@@ -175,18 +175,19 @@ class MediaPlayer(QObject):
                 audio_pitch_correction=True,
                 ytdl=False,
                 cache="yes",
-                cache_secs=20,
+                cache_secs=30,
                 cache_pause_initial="no",
-                demuxer_readahead_secs=20,
+                demuxer_readahead_secs=30,
                 vd_lavc_threads=4,
                 demuxer_lavf_probesize=1048576,
                 demuxer_lavf_analyzeduration=0.5,
                 demuxer_donate_buffer="no",
                 demuxer_hysteresis_secs=3,
+                hr_seek="yes",
                 stream_buffer_size="512KiB",
-                audio_buffer=0.1,
+                audio_buffer=0.2,
                 demuxer_lavf_o=(
-                    "http_persistent=1,reconnect=1,reconnect_streamed=1,reconnect_delay_max=3"
+                    "reconnect=1,reconnect_delay_max=4,reconnect_on_network_error=1"
                 ),
                 volume=self._volume,
                 speed=self._speed,
@@ -203,16 +204,16 @@ class MediaPlayer(QObject):
                 kwargs["icc_cache"] = "no"
                 kwargs["background"] = "color"
                 kwargs["background_color"] = "#FF000000"
-                kwargs["demuxer_max_bytes"] = "24MiB"
-                kwargs["demuxer_max_back_bytes"] = "4MiB"
+                kwargs["demuxer_max_bytes"] = "32MiB"
+                kwargs["demuxer_max_back_bytes"] = "16MiB"
                 kwargs["cursor_autohide"] = "no"
                 kwargs["msg_level"] = "all=no,vo=error"
                 kwargs["log_handler"] = self._on_mpv_log
             else:
                 kwargs["vo"] = "null"
                 kwargs["vid"] = "no"
-                kwargs["demuxer_max_bytes"] = "4MiB"
-                kwargs["demuxer_max_back_bytes"] = "1MiB"
+                kwargs["demuxer_max_bytes"] = "8MiB"
+                kwargs["demuxer_max_back_bytes"] = "4MiB"
 
             try:
                 self._mpv = mpv_mod.MPV(**kwargs)
@@ -405,17 +406,22 @@ class MediaPlayer(QObject):
                 player.vid = "auto" if video_enabled else "no"
 
             if low_latency:
-                player["hwdec"] = "no"
-                player["cache"] = "no"
-                player["cache-secs"] = 0.4
+                if not self._is_audio_only_instance:
+                    player["hwdec"] = "auto-safe"
+                player["cache"] = "yes"
+                player["cache-secs"] = 1.2
                 player["cache-pause-initial"] = "no"
-                player["demuxer-readahead-secs"] = 0.4
+                player["demuxer-readahead-secs"] = 1.2
                 player["demuxer-hysteresis-secs"] = 0
-                player["demuxer-lavf-probesize"] = 32768
-                player["demuxer-lavf-analyzeduration"] = 0.25
-                player["audio-buffer"] = 0.05
-                player["demuxer-max-bytes"] = "1MiB"
-                player["demuxer-max-back-bytes"] = "64KiB"
+                player["demuxer-lavf-probesize"] = 65536
+                player["demuxer-lavf-analyzeduration"] = 0.4
+                player["audio-buffer"] = 0.08
+                player["demuxer-max-bytes"] = "4MiB"
+                player["demuxer-max-back-bytes"] = "256KiB"
+                player["demuxer-lavf-o"] = (
+                    "reconnect=1,reconnect_streamed=1,reconnect_delay_max=3"
+                )
+                player["framedrop"] = "vo"
                 player.start = "none"
                 player.speed = 1.0
             elif live_flag and not live_seekable:
@@ -431,6 +437,9 @@ class MediaPlayer(QObject):
                 player["audio-buffer"] = 0.1
                 player["demuxer-max-bytes"] = "6MiB"
                 player["demuxer-max-back-bytes"] = "256KiB"
+                player["demuxer-lavf-o"] = (
+                    "reconnect=1,reconnect_streamed=1,reconnect_delay_max=3"
+                )
                 player.start = "none"
                 player.speed = 1.0
             elif live_flag and live_seekable:
@@ -446,24 +455,31 @@ class MediaPlayer(QObject):
                 player["audio-buffer"] = 0.1
                 player["demuxer-max-bytes"] = "8MiB"
                 player["demuxer-max-back-bytes"] = "1MiB"
+                player["demuxer-lavf-o"] = (
+                    "reconnect=1,reconnect_streamed=1,reconnect_delay_max=3"
+                )
                 player.start = "none"
                 player.speed = self._speed
             else:
                 if not self._is_audio_only_instance:
                     player["hwdec"] = "d3d11va-copy"
                 player["cache"] = "yes"
-                player["cache-secs"] = 20
+                player["cache-secs"] = 30
                 player["cache-pause-initial"] = "no"
-                player["demuxer-readahead-secs"] = 20
+                player["demuxer-readahead-secs"] = 30
                 player["demuxer-hysteresis-secs"] = 3
                 player["demuxer-lavf-probesize"] = 1048576
                 player["demuxer-lavf-analyzeduration"] = 0.5
-                player["audio-buffer"] = 0.1
+                player["audio-buffer"] = 0.2
+                player["hr-seek"] = "yes"
                 player["demuxer-max-bytes"] = (
-                    "4MiB" if self._is_audio_only_instance else "24MiB"
+                    "8MiB" if self._is_audio_only_instance else "32MiB"
                 )
                 player["demuxer-max-back-bytes"] = (
-                    "1MiB" if self._is_audio_only_instance else "4MiB"
+                    "4MiB" if self._is_audio_only_instance else "16MiB"
+                )
+                player["demuxer-lavf-o"] = (
+                    "reconnect=1,reconnect_delay_max=4,reconnect_on_network_error=1"
                 )
                 player.start = f"+{start_pos:.1f}" if start_pos > 0.5 else "none"
                 player.speed = self._speed

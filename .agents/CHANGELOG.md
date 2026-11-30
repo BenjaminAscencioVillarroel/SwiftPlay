@@ -14,6 +14,18 @@ Chronological log of major milestones and design changes for AI context continui
 
 ---
 
+## 2026-11-29 (2) — Estabilidad Discord Voz, Fluidez Stream/YouTube, Chats en Vivo y WatchParty 2×2 Kick
+- **Files:** `src/swiftplay/discord_worker.py`, `src/swiftplay/discord_service.py`, `src/swiftplay/screen_share_worker.py`, `src/swiftplay/player.py`, `src/swiftplay/ytdlp_worker.py`, `src/swiftplay/youtube_service.py`, `src/swiftplay/ui/watchparty_chat_panel.py`, `src/swiftplay/ui/watchparty_panel.py`, `src/swiftplay/ui/main_window.py`, `watchparty_relay/src/index.js`, `scripts/verify_swiftplay.py`
+- **Changes / Decisions:**
+  - **Fix crash `0xc0000005` en Discord a los ~2s (`discord_worker.py`, `discord_service.py`):** Serialización global de `sounddevice`/PortAudio bajo `_PORTAUDIO_LOCK`, guarda `AudioEngine._starting` con timestamps previos a abrir streams para evitar reaperturas paralelas desde `_housekeeping_loop`, retiro de GC forzado durante arranque de voz/warmup, `faulthandler` a `logs/discord_worker_fault.log` y captura de `stderr` en `logs/discord_worker_stderr.log`.
+  - **Fix transmisión de pantalla a 1 FPS (`screen_share_worker.py`, `player.py`):** Túnel `cloudflared` con `--protocol http2` (evitando throttling QUIC/UDP) y respaldo automático; colas relay ampliadas (`48` fragmentos) con salto limpio por keyframe; presets adaptados a túnel, `-threads 0` en `libx264`, `-fps_mode cfr`, compensación de deriva WASAPI, y visor `low_latency=True` con `hwdec="auto-safe"`, `cache="yes"` (`1.2s`), `4MiB` y `framedrop="vo"`.
+  - **YouTube/Música: fallos de reproducción, seek sin audio 10s y recargas (`ytdlp_worker.py`, `youtube_service.py`, `player.py`, `main_window.py`):** Se validó en vivo que `web` DASH directo sin PO Token devuelve HTTP 403 en `yt-dlp 2026.11.23` mientras `m3u8_native` responde HTTP 200 HD, por lo que se mantiene HLS primero acumulando todos los errores en `_run_youtube_extraction_chain` (sin ocultar errores 403/Sign-in del paso 2 que disparan cookies). En `player.py` se ampliaron los buffers VOD (`cache_secs=30`, `demuxer_max_bytes=32MiB`/`16MiB` back, `audio_buffer=0.2`, `hr_seek="yes"`, sin `http_persistent` ni `reconnect_streamed=1` en VOD), se valida expiración `expire=` en caché y `main_window.py` auto-recupera 1 vez tras `error_occurred` retomando el segundo exacto.
+  - **Chats en vivo sin actualizar manual (`watchparty_chat_panel.py`, `main_window.py`, `discord_worker.py`, `watchparty_relay/src/index.js`):** Nuevo `has_open_chat()` (basado en `not isHidden()`) + `sync_missing_messages()` para insertar DMs entrantes aunque el usuario esté en otra pestaña; Discord worker re-sincroniza el chat activo al `on_ready`/`on_resumed` y emite `chat_message` para todos los canales del servidor activo; Worker Cloudflare drena buzón en `refresh_friends` y verifica sockets zombis antes de `direct_message`.
+  - **WatchParty grilla 2×2 con 4 sub-cards (`watchparty_panel.py`, Worker desplegado):** Tarjeta de amigo expandida a 4 sub-cards independientes (`YouTube | Twitch` arriba, `Kick | YT Music` abajo) con icono verde Kick `#53FC18`, contador de espectadores y Worker Cloudflare actualizado en producción (`file_supported: true`, `kick`).
+- **Verified:** `py_compile`, `npx wrangler deploy` + `/health`, `scripts/verify_swiftplay.py` `[1/6]`–`[6/6]`.
+
+---
+
 ## 2026-11-29 — Fix Audio Cortado en Link Web de Pantalla Compartida (`screen_share_worker.py`)
 - **Files:** `src/swiftplay/screen_share_worker.py`, `scripts/verify_swiftplay.py`
 - **Changes / Decisions:**
