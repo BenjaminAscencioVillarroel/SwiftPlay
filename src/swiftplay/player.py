@@ -95,6 +95,9 @@ class MediaPlayer(QObject):
         self._has_media = False
         self._is_live = False
         self._live_seekable = False
+        self._low_latency = False
+        self._low_latency_speed = 1.0
+        self._last_ll_catchup_ts = 0.0
         self._last_was_live: bool | None = None
         self._streams_played = 0
         self._loading_generation = 0
@@ -242,12 +245,30 @@ class MediaPlayer(QObject):
 
         @player.property_observer("time-pos")
         def _on_time_pos(_name, value):
-            if (
-                self._shutdown
-                or self._unloading
-                or value is None
-                or (self._is_live and not self._live_seekable)
-            ):
+            if self._shutdown or self._unloading or value is None:
+                return
+            if self._low_latency:
+                now_ll = time.monotonic()
+                if (now_ll - self._last_ll_catchup_ts) >= 0.5:
+                    self._last_ll_catchup_ts = now_ll
+                    try:
+                        cdur = getattr(player, "demuxer_cache_duration", None)
+                        if cdur is not None:
+                            c_s = float(cdur)
+                            target_spd = self._low_latency_speed
+                            if c_s > 2.2:
+                                target_spd = 1.08
+                            elif c_s > 1.35:
+                                target_spd = 1.04
+                            elif c_s <= 0.85:
+                                target_spd = 1.0
+                            if target_spd != self._low_latency_speed:
+                                self._low_latency_speed = target_spd
+                                player.speed = target_spd
+                    except Exception:
+                        pass
+                return
+            if self._is_live and not self._live_seekable:
                 return
             pos = float(value)
             now = time.monotonic()
@@ -394,9 +415,13 @@ class MediaPlayer(QObject):
 
             self._loading_generation += 1
             self._user_stopped = False
+            was_low_latency = self._low_latency
             self._has_media = True
             self._is_live = live_flag
             self._live_seekable = live_seekable
+            self._low_latency = bool(low_latency)
+            self._low_latency_speed = 1.0
+            self._last_ll_catchup_ts = 0.0
             self._last_pos_emit_ts = 0.0
             self._last_pos_emit_val = -10.0
 
@@ -407,13 +432,18 @@ class MediaPlayer(QObject):
                 self._vo_needs_reinit = False
                 player.vid = "auto" if video_enabled else "no"
 
+            if was_low_latency and not low_latency:
+                player["framedrop"] = "no"
+                player["hr-seek"] = "always"
+
             if low_latency:
                 if not self._is_audio_only_instance:
                     player["hwdec"] = "auto-safe"
+                player["hr-seek"] = "no"
                 player["cache"] = "yes"
-                player["cache-secs"] = 1.2
+                player["cache-secs"] = 2.5
                 player["cache-pause-initial"] = "no"
-                player["demuxer-readahead-secs"] = 1.2
+                player["demuxer-readahead-secs"] = 2.5
                 player["demuxer-hysteresis-secs"] = 0
                 player["demuxer-lavf-probesize"] = 65536
                 player["demuxer-lavf-analyzeduration"] = 0.4

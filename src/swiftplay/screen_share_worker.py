@@ -25,9 +25,9 @@ import time
 from typing import Any, Callable
 
 _QUALITY_PRESETS: dict[str, tuple[int, int, str, str, str]] = {
-    "480p": (854, 480, "1200k", "1700k", "900k"),
-    "720p": (1280, 720, "2200k", "3000k", "1600k"),
-    "1080p": (1920, 1080, "3400k", "4600k", "2400k"),
+    "480p": (854, 480, "1000k", "1400k", "800k"),
+    "720p": (1280, 720, "1800k", "2500k", "1400k"),
+    "1080p": (1920, 1080, "2600k", "3500k", "2000k"),
 }
 
 
@@ -174,6 +174,95 @@ class Mp4FragmentSplitter:
         if pos > 0:
             del self._buf[:pos]
         return emitted
+
+
+def rewrite_moof_tfdt_gapless(frag: bytes, next_dts: dict[int, int]) -> bytes:
+    """Reescribe tfdt en cada traf del moof para mantener DTS monotónico continuo por cliente tras descartes."""
+    if len(frag) < 16 or frag[4:8] != b"moof":
+        return frag
+    moof_sz = int.from_bytes(frag[0:4], "big")
+    if moof_sz < 16 or moof_sz > len(frag):
+        return frag
+    buf: bytearray | None = None
+    pos = 8
+    while pos + 8 <= moof_sz:
+        sz = int.from_bytes(frag[pos : pos + 4], "big")
+        tp = frag[pos + 4 : pos + 8]
+        if sz < 8 or pos + sz > moof_sz:
+            break
+        if tp == b"traf":
+            traf_end = pos + sz
+            tid: int | None = None
+            default_dur = 0
+            tfdt_off = -1
+            tfdt_ver = 0
+            orig_tfdt: int | None = None
+            frag_dur = 0
+            p2 = pos + 8
+            while p2 + 8 <= traf_end:
+                s2 = int.from_bytes(frag[p2 : p2 + 4], "big")
+                t2 = frag[p2 + 4 : p2 + 8]
+                if s2 < 8 or p2 + s2 > traf_end:
+                    break
+                if t2 == b"tfhd" and s2 >= 16:
+                    tf_flags = int.from_bytes(frag[p2 + 9 : p2 + 12], "big")
+                    tid = int.from_bytes(frag[p2 + 12 : p2 + 16], "big")
+                    cur = p2 + 16
+                    if tf_flags & 0x000001:
+                        cur += 8
+                    if tf_flags & 0x000002:
+                        cur += 4
+                    if (tf_flags & 0x000008) and cur + 4 <= p2 + s2:
+                        default_dur = int.from_bytes(frag[cur : cur + 4], "big")
+                elif t2 == b"tfdt" and s2 >= 16:
+                    tfdt_ver = frag[p2 + 8]
+                    tfdt_off = p2 + 12
+                    if tfdt_ver == 1 and s2 >= 20:
+                        orig_tfdt = int.from_bytes(frag[tfdt_off : tfdt_off + 8], "big")
+                    else:
+                        orig_tfdt = int.from_bytes(frag[tfdt_off : tfdt_off + 4], "big")
+                elif t2 == b"trun" and s2 >= 16:
+                    tr_flags = int.from_bytes(frag[p2 + 9 : p2 + 12], "big")
+                    sample_count = int.from_bytes(frag[p2 + 12 : p2 + 16], "big")
+                    cur = p2 + 16
+                    if tr_flags & 0x000001:
+                        cur += 4
+                    if tr_flags & 0x000004:
+                        cur += 4
+                    has_dur = bool(tr_flags & 0x000100)
+                    has_size = bool(tr_flags & 0x000200)
+                    has_flags = bool(tr_flags & 0x000400)
+                    has_cto = bool(tr_flags & 0x000800)
+                    stride = (
+                        (4 if has_dur else 0)
+                        + (4 if has_size else 0)
+                        + (4 if has_flags else 0)
+                        + (4 if has_cto else 0)
+                    )
+                    if has_dur and stride > 0:
+                        for _ in range(sample_count):
+                            if cur + stride > p2 + s2:
+                                break
+                            frag_dur += int.from_bytes(frag[cur : cur + 4], "big")
+                            cur += stride
+                    else:
+                        frag_dur += sample_count * default_dur
+                p2 += s2
+
+            if tid is not None and tfdt_off > 0 and orig_tfdt is not None:
+                target_dts = next_dts.get(tid, orig_tfdt)
+                if target_dts != orig_tfdt:
+                    if buf is None:
+                        buf = bytearray(frag)
+                    if tfdt_ver == 1:
+                        buf[tfdt_off : tfdt_off + 8] = max(0, target_dts).to_bytes(8, "big")
+                    else:
+                        buf[tfdt_off : tfdt_off + 4] = (max(0, target_dts) & 0xFFFFFFFF).to_bytes(
+                            4, "big"
+                        )
+                next_dts[tid] = max(0, target_dts) + frag_dur
+        pos += sz
+    return bytes(buf) if buf is not None else frag
 
 
 class _RECT(ctypes.Structure):
@@ -388,6 +477,31 @@ def _compute_idle_silence_frames(
         return 0, silence_start_ts, silence_sent_frames
     pad_frames = min(missing, max(min_frames, int(sample_rate * max_chunk_s)))
     return pad_frames, silence_start_ts, silence_sent_frames + pad_frames
+
+
+def _compute_pre_burst_silence_frames(
+    now: float,
+    stream_start_ts: float,
+    last_real_ts: float,
+    total_frames_fed: int,
+    frames_this_tick: int,
+    sample_rate: int,
+    *,
+    min_gap_s: float = 0.045,
+    min_deficit_s: float = 0.025,
+    max_pad_s: float = 0.25,
+) -> int:
+    """Rellena el hueco previo a una ráfaga de audio tras micro-pausas WASAPI (<120 ms) sin tocar audio activo."""
+    if frames_this_tick <= 0 or sample_rate <= 0:
+        return 0
+    unaccounted_gap_s = (now - last_real_ts) - (frames_this_tick / float(sample_rate))
+    if unaccounted_gap_s + 1e-6 < min_gap_s:
+        return 0
+    want_total = int(round((now - stream_start_ts) * sample_rate))
+    deficit = want_total - (total_frames_fed + frames_this_tick)
+    if deficit < max(1, int(sample_rate * min_deficit_s)):
+        return 0
+    return max(0, min(int(round(unaccounted_gap_s * sample_rate)), deficit, int(sample_rate * max_pad_s)))
 
 
 class WasapiLoopbackCapture:
@@ -767,7 +881,7 @@ class WasapiLoopbackCapture:
             next_tick = time.monotonic() + tick_s
             stream_start_ts = time.monotonic()
             total_frames_fed = 0
-            last_real_ts = stream_start_ts
+            last_real_ts = stream_start_ts - 0.12
             silence_start_ts = 0.0
             silence_sent_frames = 0
 
@@ -837,6 +951,17 @@ class WasapiLoopbackCapture:
 
                     now_post = time.monotonic()
                     if frames_this_tick > 0:
+                        pre_pad = _compute_pre_burst_silence_frames(
+                            now_post,
+                            stream_start_ts,
+                            last_real_ts,
+                            total_frames_fed,
+                            frames_this_tick,
+                            sr,
+                        )
+                        if pre_pad > 0:
+                            chunks.insert(0, b"\x00" * (pre_pad * bpf))
+                            total_frames_fed += pre_pad
                         payload = b"".join(chunks)
                         total_frames_fed += frames_this_tick
                         last_real_ts = now_post
@@ -856,7 +981,7 @@ class WasapiLoopbackCapture:
                         want_total = int(round((now_post - stream_start_ts) * sr))
                         drift_frames = want_total - total_frames_fed
                         if drift_frames > pad_frames:
-                            pad_frames = min(drift_frames, max(pad_frames, int(sr * 0.08)))
+                            pad_frames = min(drift_frames, max(pad_frames, int(sr * 0.20)))
                         total_frames_fed += pad_frames
                         payload = (
                             silence_tick
@@ -938,7 +1063,7 @@ def probe_best_encoder(ffmpeg_path: Path) -> str:
 
 def _encoder_args(encoder: str, quality: str, fps: int) -> list[str]:
     _w, _h, br, max_br, buf_sz = _QUALITY_PRESETS.get(quality, _QUALITY_PRESETS["720p"])
-    gop = str(max(12, fps // 2))
+    gop = str(max(24, int(round(fps * 0.75))))
     if encoder == "h264_nvenc":
         return [
             "-c:v",
@@ -1147,6 +1272,10 @@ def build_ffmpeg_command(
     elif audio_info is not None:
         a_fmt, a_sr, a_ch = audio_info
         cmd += [
+            "-probesize",
+            "4096",
+            "-analyzeduration",
+            "0",
             "-f",
             a_fmt,
             "-ar",
@@ -1380,9 +1509,10 @@ _WATCH_HTML_TEMPLATE = """<!DOCTYPE html>
   syncBtn.onclick = () => {{
     try {{
       if (vid.buffered.length > 0) {{
-        const bufStart = vid.buffered.start(0);
-        const end = vid.buffered.end(vid.buffered.length - 1);
-        vid.currentTime = Math.max(bufStart, end - 0.65);
+        const lastIdx = vid.buffered.length - 1;
+        const lastStart = vid.buffered.start(lastIdx);
+        const end = vid.buffered.end(lastIdx);
+        vid.currentTime = Math.max(lastStart + 0.04, end - 0.65);
         vid.playbackRate = 1.0;
       }}
     }} catch (_e) {{}}
@@ -1396,30 +1526,32 @@ _WATCH_HTML_TEMPLATE = """<!DOCTYPE html>
     if (ended || !vid || !vid.buffered || vid.buffered.length === 0) return;
     try {{
       const bufStart = vid.buffered.start(0);
-      const end = vid.buffered.end(vid.buffered.length - 1);
+      const lastIdx = vid.buffered.length - 1;
+      const lastStart = vid.buffered.start(lastIdx);
+      const end = vid.buffered.end(lastIdx);
       if (!started) {{
-        vid.currentTime = Math.max(bufStart, end - TARGET_LATENCY);
+        vid.currentTime = Math.max(lastStart + 0.04, end - TARGET_LATENCY);
         started = true;
         vid.playbackRate = 1.0;
         vid.play().catch(() => {{}});
         return;
       }}
       if (vid.currentTime < bufStart - 0.05) {{
-        vid.currentTime = Math.max(bufStart, end - TARGET_LATENCY);
+        vid.currentTime = Math.max(lastStart + 0.04, end - TARGET_LATENCY);
         vid.playbackRate = 1.0;
       }} else if (vid.buffered.length > 1) {{
-        for (let i = 0; i < vid.buffered.length - 1; i++) {{
+        for (let i = 0; i < lastIdx; i++) {{
           const rEnd = vid.buffered.end(i);
           const nextStart = vid.buffered.start(i + 1);
-          if (vid.currentTime >= rEnd - 0.08 && vid.currentTime < nextStart) {{
-            vid.currentTime = nextStart + 0.02;
+          if (vid.currentTime >= rEnd - 0.25 && vid.currentTime < nextStart) {{
+            vid.currentTime = nextStart + 0.04;
             break;
           }}
         }}
       }}
       const lag = end - vid.currentTime;
       if (lag > HARD_SEEK_LAG) {{
-        vid.currentTime = Math.max(bufStart, end - TARGET_LATENCY);
+        vid.currentTime = Math.max(lastStart + 0.04, end - TARGET_LATENCY);
         vid.playbackRate = 1.0;
       }} else if (lag > CATCHUP_MED) {{
         if (vid.playbackRate !== 1.08) vid.playbackRate = 1.08;
@@ -1568,7 +1700,7 @@ _WATCH_HTML_TEMPLATE = """<!DOCTYPE html>
         initChunk = bin;
       }} else {{
         queue.push(bin);
-        if (queue.length > 36) queue.splice(0, queue.length - 16);
+        if (queue.length > 10) queue.splice(0, queue.length - 2);
       }}
       flushQueue();
     }};
@@ -1780,9 +1912,10 @@ class ScreenShareRelay:
             await ws.close()
             return ws
 
-        q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=48)
+        q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=10)
         self._ws_queues.add(q)
         self._emit_viewer_stats()
+        next_dts: dict[int, int] = {}
 
         async def _drain_rx() -> None:
             try:
@@ -1806,8 +1939,9 @@ class ScreenShareRelay:
                 }
             )
             await ws.send_bytes(self.splitter.init_segment)
-            for frag_init in self.splitter.recent_fragments:
-                await ws.send_bytes(frag_init)
+            latest_ws_init = self.splitter.latest_fragment
+            if latest_ws_init is not None:
+                await ws.send_bytes(rewrite_moof_tfdt_gapless(latest_ws_init, next_dts))
 
             while not self._ended and not ws.closed:
                 get_task = asyncio.create_task(q.get())
@@ -1823,6 +1957,7 @@ class ScreenShareRelay:
                     await ws.send_json({"type": "ended"})
                     break
                 if frag is _RESET_SENTINEL:
+                    next_dts.clear()
                     await ws.send_json(
                         {
                             "type": "reset",
@@ -1854,10 +1989,11 @@ class ScreenShareRelay:
                         }
                     )
                     await ws.send_bytes(self.splitter.init_segment)
-                    for frag_init in self.splitter.recent_fragments:
-                        await ws.send_bytes(frag_init)
+                    latest_reinit = self.splitter.latest_fragment
+                    if latest_reinit is not None:
+                        await ws.send_bytes(rewrite_moof_tfdt_gapless(latest_reinit, next_dts))
                     continue
-                await ws.send_bytes(frag)
+                await ws.send_bytes(rewrite_moof_tfdt_gapless(frag, next_dts))
         except Exception:
             pass
         finally:
@@ -1896,18 +2032,20 @@ class ScreenShareRelay:
         )
         await resp.prepare(request)
 
-        q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=48)
+        q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=10)
         self._http_queues.add(q)
         self._emit_viewer_stats()
+        next_dts: dict[int, int] = {}
         try:
             await resp.write(init_seg)
-            for frag_init in self.splitter.recent_fragments:
-                await resp.write(frag_init)
+            latest_http_init = self.splitter.latest_fragment
+            if latest_http_init is not None:
+                await resp.write(rewrite_moof_tfdt_gapless(latest_http_init, next_dts))
             while not self._ended:
                 frag = await q.get()
                 if frag is None or frag is _RESET_SENTINEL:
                     break
-                await resp.write(frag)
+                await resp.write(rewrite_moof_tfdt_gapless(frag, next_dts))
         except Exception:
             pass
         finally:

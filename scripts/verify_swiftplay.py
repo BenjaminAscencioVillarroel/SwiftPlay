@@ -2458,6 +2458,7 @@ def test_gui_and_libmpv_smoke(
                             )
                         )
                         try:
+                            win.watchparty_svc._conn_state = "connected"
                             chat_pnl._on_send_clicked()
                             app.processEvents()
                             assert not chat_pnl.pending_file_bar.isVisible()
@@ -5753,8 +5754,10 @@ from swiftplay.screen_share_worker import (
     _WAVEFORMATEX,
     _WAVEFORMATEXTENSIBLE,
     _compute_idle_silence_frames,
+    _compute_pre_burst_silence_frames,
     build_ffmpeg_command,
     probe_best_encoder,
+    rewrite_moof_tfdt_gapless,
 )
 import os as _os
 
@@ -5767,6 +5770,10 @@ _pad1, _s_ts, _s_sent = _compute_idle_silence_frames(10.14, 10.00, _s_ts, _s_sen
 assert _pad1 == 960 and _s_sent == 960
 _pad2, _s_ts, _s_sent = _compute_idle_silence_frames(10.30, 10.00, _s_ts, _s_sent, 48000)
 assert _pad2 == 2400
+# Audio activo continuo (incluso si el hilo despierta tras 80ms drenando 3840 frames reales) NO inyecta silencio
+assert _compute_pre_burst_silence_frames(10.085, 0.0, 10.000, 480000, 3840, 48000) == 0
+# Micro-pausa genuina (<120ms, ej. 85ms sin paquetes seguida de 10ms=480 frames) sí recupera el hueco previo
+assert _compute_pre_burst_silence_frames(10.085, 0.0, 10.000, 480000, 480, 48000) == 3600
 
 # Verificar que Mp4FragmentSplitter conserva hasta 2 fragmentos recientes
 def _box(t, p=b""):
@@ -5843,12 +5850,24 @@ from swiftplay.screen_share_worker import ScreenShareWorkerApp as _SSWorkerApp
 from swiftplay.player import MediaPlayer as _MpCls
 assert "--protocol" in _probe_insp.getsource(_SSWorkerApp._start_cloudflared) and "http2" in _probe_insp.getsource(_SSWorkerApp._start_cloudflared)
 assert 'player["cache"] = "yes"' in _probe_insp.getsource(_MpCls.play_stream) and 'player["hwdec"] = "auto-safe"' in _probe_insp.getsource(_MpCls.play_stream)
+assert 'player["hr-seek"] = "no"' in _probe_insp.getsource(_MpCls.play_stream)
 # Probar pipe:0 real de audio f32le + testsrc con -frames:v 8 antes de '-f mp4'
 cmd_short = cmd_audio[:-7] + ["-frames:v", "8", "-shortest"] + cmd_audio[-7:]
 res_a = subprocess.run(cmd_short, input=b"\\x00" * (48000 * 8), capture_output=True, timeout=10)
 assert res_a.returncode == 0 and b"moov" in res_a.stdout and b"mp4a" in res_a.stdout and b"moof" in res_a.stdout, (
     f"FFmpeg pipe:0 f32le falló: rc={res_a.returncode} {res_a.stderr.decode('utf-8', 'replace')}"
 )
+_spl_real = Mp4FragmentSplitter()
+_real_frags = _spl_real.feed(res_a.stdout)
+assert _real_frags, "Mp4FragmentSplitter debe extraer al menos 1 fragmento real"
+_dts_map = {}
+_f0 = rewrite_moof_tfdt_gapless(_real_frags[0], _dts_map)
+assert _f0 is _real_frags[0] and 1 in _dts_map and 2 in _dts_map
+_expected_v = _dts_map[1]
+# Simular salto de 30s en tfdt original y comprobar que rewrite_moof_tfdt_gapless mantiene continuidad exacta
+_dts_jump = {1: 500, 2: 1000}
+_f_patched = rewrite_moof_tfdt_gapless(_real_frags[0], _dts_jump)
+assert _f_patched != _real_frags[0] and _dts_jump[1] == 500 + _expected_v
 
 info = json.loads(%s)
 try:
@@ -5862,6 +5881,7 @@ with urllib.request.urlopen(info["local_watch_url"], timeout=5) as r:
     body = r.read().decode("utf-8")
     assert "MediaSource" in body and "WebSocket" in body
     assert "maintainPlayback" in body and "playbackRate" in body and "end - 0.15" not in body
+    assert "lastStart" in body and "Math.max(lastStart" in body
 
 with urllib.request.urlopen(info["local_stream_url"], timeout=6) as r:
     assert r.status == 200

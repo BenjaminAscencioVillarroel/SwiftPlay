@@ -14,6 +14,15 @@ Chronological log of major milestones and design changes for AI context continui
 
 ---
 
+## 2026-12-01 — Fix Caída a ~1 FPS tras 2–3 Minutos en Transmisión de Pantalla (Aislado en ScreenShare + Visor `low_latency`)
+- **Files:** `src/swiftplay/screen_share_worker.py`, `src/swiftplay/player.py`, `scripts/verify_swiftplay.py`
+- **Changes / Decisions:**
+  - **Sincronización continua WASAPI → FFmpeg `pipe:0` sin bloquear captura de video (`screen_share_worker.py`):** Se añadió `_compute_pre_burst_silence_frames(...)` junto con `-probesize 4096 -analyzeduration 0` y arranque inmediato en `WasapiLoopbackCapture._worker`. Cuando existen micro-pausas reales `< 120 ms` en el motor de audio de Windows antes de una nueva ráfaga, se antepone únicamente el silencio faltante previo a la ráfaga sin alterar jamás el audio continuo activo, evitando que `pipe:0` acumule segundos de atraso frente a `ddagrab`/`gdigrab` y bloquee el planificador de entrada de video de FFmpeg tras 1–3 minutos.
+  - **Continuidad monotónica `tfdt` por espectador en fMP4 (`rewrite_moof_tfdt_gapless`, `ScreenShareRelay`):** Cada conexión HTTP (`/stream.mp4` para `libmpv`) y WebSocket (`/ws` para navegador MSE) mantiene `baseMediaDecodeTime` continuo sin copia extra en estado normal y reescribe `tfdt` al saltar a keyframe tras congestión de red, eliminando la congelación de `libmpv` por `Invalid audio PTS` / `avsync` positivo y reduciendo las colas por cliente de `48` (`~24 s`) a `10` fragmentos con arranque desde `latest_fragment`.
+  - **Optimización para túneles Cloudflare y MSE (`screen_share_worker.py`):** Presets ajustados al techo sostenido de Quick Tunnels (`480p: 1000k/1400k`, `720p: 1800k/2500k`, `1080p: 2600k/3500k`) con GOP `0.75 s` (`24`/`45`), y corrección en `_WATCH_HTML_TEMPLATE` (`maintainPlayback` / `syncBtn`) usando `vid.buffered.start(lastIdx)` para nunca hacer seek hacia huecos no bufferizados cuando `vid.buffered.length > 1`.
+  - **Aislamiento estricto del visor `low_latency` (`player.py`):** Únicamente cuando `low_latency=True` (usado exclusivamente por `_screen_player` en compartida de pantalla), se fija `hr-seek="no"`, `cache-secs=2.5`, `demuxer-readahead-secs=2.5` y catch-up suave (`1.04x`/`1.08x`) según `demuxer_cache_duration`, restaurando `framedrop`/`hr-seek` si la instancia cambia de modo y dejando intactos YouTube, YT Music, Twitch, Kick, WatchParty y voz de Discord.
+- **Verified:** `py_compile`, `scripts/verify_swiftplay.py` `[1/6]`–`[6/6]` y prueba de estrés E2E con micro-pausas WASAPI + descartes forzados en `/stream.mp4`.
+
 ## 2026-11-30 (2) — Píldora Interactiva SwiftPlay, Barra Limpia Windows, Íconos Separados y Sistema de 2 Colores
 - **Files:** `src/swiftplay/themes.py`, `src/swiftplay/ui/settings_dialog.py`, `src/swiftplay/ui/brand_logo.py`, `src/swiftplay/windows_os.py`, `src/swiftplay/main.py`, `src/swiftplay/ui/main_window.py`, `src/swiftplay/ui/discord_notification.py`, `assets/swiftplay.ico`, `assets/swiftplay.png`, `scripts/verify_swiftplay.py`
 - **Changes / Decisions:**
