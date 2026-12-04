@@ -94,6 +94,10 @@ class YtdlpWorkerClient:
                     str(self._max_requests),
                 ]
             )
+        cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if sys.platform == "win32":
+            # BELOW_NORMAL_PRIORITY_CLASS evita que python.exe / node.exe roben CPU a juegos en primer plano
+            cflags |= getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000)
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -105,7 +109,7 @@ class YtdlpWorkerClient:
             bufsize=1,
             cwd=str(APP_ROOT),
             env=worker_env,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            creationflags=cflags,
         )
         assign_process_to_child_job(proc)
         return proc

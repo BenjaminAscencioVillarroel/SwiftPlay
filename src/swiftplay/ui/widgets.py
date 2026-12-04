@@ -358,6 +358,9 @@ class RoundedThumbWidget(QWidget):
         self._press_t = 0.0
 
     def _on_bars_tick(self) -> None:
+        win = self.window()
+        if not self.isVisible() or (win is not None and (win.isMinimized() or not win.isVisible())):
+            return
         self._bars_phase = (self._bars_phase + 1) % 6
         self.update()
 
@@ -1898,14 +1901,17 @@ class MusicRowWidget(QFrame):
                 self.fav_btn.setToolTip("Guardar en Mi música")
 
     def set_current(self, is_current: bool) -> None:
-        self._is_current = is_current
-        self.setProperty("current", "true" if is_current else "false")
+        want = bool(is_current)
+        if self._is_current == want:
+            return
+        self._is_current = want
+        self.setProperty("current", "true" if want else "false")
         self.style().unpolish(self)
         self.style().polish(self)
-        self.thumb_label.set_force_play_overlay(is_current)
-        if not is_current:
+        self.thumb_label.set_force_play_overlay(want)
+        if not want:
             self.thumb_label.set_playing_bars(False)
-        color = self._palette.accent if is_current else self._palette.text
+        color = self._palette.accent if want else self._palette.text
         self.title_lbl.setStyleSheet(f"font-size: 13px; font-weight: 600; color: {color};")
         self.update()
 

@@ -2676,35 +2676,54 @@ class MainWindow(QMainWindow):
     # Persistencia de última sesión + liberación en reposo
     # ------------------------------------------------------------------
 
-    def persist_session_state(self, force: bool = True) -> None:
+    def persist_session_state(self, force: bool = True, *, async_disk: bool = False) -> None:
         if not force and (time.monotonic() - self._last_saved_session_ts) < 5.0:
             return
         self._last_saved_session_ts = time.monotonic()
         is_twitch_cur = self._video_item is not None and self._video_item.kind in ("twitch", "kick")
-        if is_twitch_cur:
-            prev = load_session_state(self._session_state_path)
-            v_it = prev.video_item
-            v_pos = prev.video_pos
-            v_dur = prev.video_dur
-        else:
-            v_it = self._video_item
-            v_pos = float(self._video_pos or 0.0)
-            v_dur = float(self._video_dur or 0.0)
-        state = SessionState(
-            active_deck="music" if (is_twitch_cur and self._music_item is not None) else self._active_deck,
-            video_item=v_it,
-            video_pos=v_pos,
-            video_dur=v_dur,
-            music_item=self._music_item,
-            music_pos=float(self._music_pos or 0.0),
-            music_dur=float(self._music_dur or 0.0),
-            music_queue=list(self._music_queue),
-            queue_index=self._queue_index,
+        snap_active_deck: Literal["video", "music"] = (
+            "music" if (is_twitch_cur and self._music_item is not None) else self._active_deck
         )
-        try:
-            save_session_state(state, self._session_state_path)
-        except Exception:
-            pass
+        snap_v_it = self._video_item
+        snap_v_pos = float(self._video_pos or 0.0)
+        snap_v_dur = float(self._video_dur or 0.0)
+        snap_m_it = self._music_item
+        snap_m_pos = float(self._music_pos or 0.0)
+        snap_m_dur = float(self._music_dur or 0.0)
+        snap_queue = list(self._music_queue)
+        snap_q_idx = self._queue_index
+        target_path = self._session_state_path
+
+        def _write_snap() -> None:
+            if is_twitch_cur:
+                prev = load_session_state(target_path)
+                v_it = prev.video_item
+                v_pos = prev.video_pos
+                v_dur = prev.video_dur
+            else:
+                v_it = snap_v_it
+                v_pos = snap_v_pos
+                v_dur = snap_v_dur
+            state = SessionState(
+                active_deck=snap_active_deck,
+                video_item=v_it,
+                video_pos=v_pos,
+                video_dur=v_dur,
+                music_item=snap_m_it,
+                music_pos=snap_m_pos,
+                music_dur=snap_m_dur,
+                music_queue=snap_queue,
+                queue_index=snap_q_idx,
+            )
+            try:
+                save_session_state(state, target_path)
+            except Exception:
+                pass
+
+        if async_disk and not self._cleaned_up:
+            self._run_async(_write_snap, on_done=lambda _r: None)
+        else:
+            _write_snap()
 
     def _restore_last_session(self) -> None:
         state = load_session_state(self._session_state_path)
@@ -6308,7 +6327,7 @@ class MainWindow(QMainWindow):
                 self._queue_index -= trim
 
         self._refresh_badges()
-        if self.stack.currentIndex() == self.PAGE_MUSIC_PLAYER or added > 0:
+        if self.stack.currentIndex() == self.PAGE_MUSIC_PLAYER:
             self._render_queue()
         if added > 0:
             self._notify_wp_local_event("music", "queue_update", bypass_suppress=True)
@@ -6317,6 +6336,8 @@ class MainWindow(QMainWindow):
             self._pending_advance_after_radio = False
             if self._queue_index + 1 < len(self._music_queue):
                 self._play_queue_index(self._queue_index + 1)
+        elif added > 0:
+            self._schedule_next_music_prefetch(1500)
 
     def _on_radio_tracks_error(self, gen: int) -> None:
         if gen != self._radio_gen:
@@ -6366,8 +6387,6 @@ class MainWindow(QMainWindow):
         if 0 <= idx < len(self._music_queue):
             self._queue_index = idx
             self._play_music_item(self._music_queue[idx])
-            if self.stack.currentIndex() == self.PAGE_MUSIC_PLAYER:
-                self._render_queue()
 
     def _enqueue_music_item(self, item: MediaItem) -> None:
         self._music_queue.append(item)
@@ -6423,9 +6442,13 @@ class MainWindow(QMainWindow):
             self._music_dur if same_item else 0.0,
             float(item.duration_sec or 0),
         )
-        self.db.record_play(item)
         self._music_history_page_dirty = True
-        self.persist_session_state(force=True)
+        if not self._cleaned_up:
+            self._run_async(
+                lambda it=item: self.db.record_play(it) if not self._cleaned_up else None,
+                on_done=lambda _r: None,
+            )
+        self.persist_session_state(force=True, async_disk=True)
         self.music_player.set_speed(1.0)
         self.music_panel.set_current_item(item, self.db.is_in_my_music(item.video_id))
         self._sync_bottom_bar()
@@ -6500,7 +6523,16 @@ class MainWindow(QMainWindow):
         self._update_bottom_bar_visibility()
         self._refresh_close_media_btn()
 
-        # Pre-resolver la siguiente canción en segundo plano para transición instantánea
+        # Pre-resolver la siguiente canción de forma diferida para no competir con la transición actual
+        self._schedule_next_music_prefetch(2000)
+
+    def _schedule_next_music_prefetch(self, delay_ms: int = 2000) -> None:
+        gen = self._music_play_gen
+        QTimer.singleShot(max(0, int(delay_ms)), lambda g=gen: self._run_next_music_prefetch(g))
+
+    def _run_next_music_prefetch(self, gen: int) -> None:
+        if self._cleaned_up or gen != self._music_play_gen:
+            return
         nxt_idx = self._queue_index + 1
         if 0 <= nxt_idx < len(self._music_queue) and self._prefetch_inflight < 2:
             nxt = self._music_queue[nxt_idx]
@@ -6786,7 +6818,7 @@ class MainWindow(QMainWindow):
             self._music_idle_unload_timer.stop()
             self._active_deck = "music"
         else:
-            self.persist_session_state(force=True)
+            self.persist_session_state(force=True, async_disk=True)
             if self.music_player.is_loaded:
                 self._music_idle_unload_timer.start()
         self._sync_bottom_bar()

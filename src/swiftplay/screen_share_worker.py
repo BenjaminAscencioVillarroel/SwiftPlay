@@ -1462,6 +1462,7 @@ _WATCH_HTML_TEMPLATE = """<!DOCTYPE html>
 
   let ended = false;
   let hasAudio = false;
+  let activeWs = null;
   let ms = null;
   let sb = null;
   let msUrl = null;
@@ -1469,6 +1470,12 @@ _WATCH_HTML_TEMPLATE = """<!DOCTYPE html>
   let initAppended = false;
   let started = false;
   let watchdogTimer = null;
+  let pingTimer = null;
+  let reconnectTimer = null;
+  let lastRxTs = Date.now();
+  let lastPosVal = -1;
+  let lastPosAdvanceTs = Date.now();
+  let lastReconnectTs = 0;
   const queue = [];
 
   const TARGET_LATENCY = 0.85;
@@ -1522,9 +1529,72 @@ _WATCH_HTML_TEMPLATE = """<!DOCTYPE html>
     else stage.requestFullscreen().catch(() => {{}});
   }};
 
+  function resetMediaPipeline() {{
+    const keepMuted = vid.muted;
+    const keepVol = vid.volume;
+    queue.length = 0;
+    initChunk = null;
+    initAppended = false;
+    started = false;
+    lastPosVal = -1;
+    lastPosAdvanceTs = Date.now();
+    vid.playbackRate = 1.0;
+    if (msUrl) {{
+      try {{ URL.revokeObjectURL(msUrl); }} catch (_e) {{}}
+      msUrl = null;
+    }}
+    ms = null;
+    sb = null;
+    vid.removeAttribute("src");
+    try {{ vid.load(); }} catch (_e) {{}}
+    vid.muted = keepMuted;
+    vid.volume = keepVol;
+  }}
+
+  function reconnectInPlace(reasonTxt) {{
+    if (ended) return;
+    const now = Date.now();
+    if (now - lastReconnectTs < 2500) return;
+    lastReconnectTs = now;
+    lastRxTs = now;
+    lastPosAdvanceTs = now;
+    if (reconnectTimer) {{
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }}
+    if (activeWs) {{
+      try {{
+        activeWs.onclose = null;
+        activeWs.onerror = null;
+        activeWs.onmessage = null;
+        activeWs.close();
+      }} catch (_e) {{}}
+      activeWs = null;
+    }}
+    statusEl.textContent = reasonTxt || "Reconectando...";
+    resetMediaPipeline();
+    connectWs();
+  }}
+
   function maintainPlayback() {{
-    if (ended || !vid || !vid.buffered || vid.buffered.length === 0) return;
+    if (ended || !vid) return;
+    const nowMs = Date.now();
+    if ((nowMs - lastRxTs) > 5500) {{
+      reconnectInPlace("Reconectando túnel...");
+      return;
+    }}
+    if (!vid.buffered || vid.buffered.length === 0) return;
     try {{
+      if (Math.abs(vid.currentTime - lastPosVal) >= 0.04) {{
+        lastPosVal = vid.currentTime;
+        lastPosAdvanceTs = nowMs;
+      }} else if (
+        vid.error ||
+        (started && !vid.paused && (nowMs - lastPosAdvanceTs) > 5000 && (nowMs - lastRxTs) < 2500)
+      ) {{
+        reconnectInPlace("Resincronizando video...");
+        return;
+      }}
       const bufStart = vid.buffered.start(0);
       const lastIdx = vid.buffered.length - 1;
       const lastStart = vid.buffered.start(lastIdx);
@@ -1532,6 +1602,8 @@ _WATCH_HTML_TEMPLATE = """<!DOCTYPE html>
       if (!started) {{
         vid.currentTime = Math.max(lastStart + 0.04, end - TARGET_LATENCY);
         started = true;
+        lastPosVal = vid.currentTime;
+        lastPosAdvanceTs = nowMs;
         vid.playbackRate = 1.0;
         vid.play().catch(() => {{}});
         return;
@@ -1569,6 +1641,13 @@ _WATCH_HTML_TEMPLATE = """<!DOCTYPE html>
   vid.addEventListener("waiting", maintainPlayback);
   vid.addEventListener("stalled", maintainPlayback);
   watchdogTimer = setInterval(maintainPlayback, 250);
+  pingTimer = setInterval(() => {{
+    try {{
+      if (!ended && activeWs && activeWs.readyState === WebSocket.OPEN) {{
+        activeWs.send('{{"type":"ping"}}');
+      }}
+    }} catch (_e) {{}}
+  }}, 12000);
 
   function flushQueue() {{
     if (!sb || sb.updating) return;
@@ -1643,29 +1722,29 @@ _WATCH_HTML_TEMPLATE = """<!DOCTYPE html>
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const ws = new WebSocket(proto + "//" + location.host + "/ws?t=" + encodeURIComponent(token));
     ws.binaryType = "arraybuffer";
+    activeWs = ws;
+    lastRxTs = Date.now();
 
     ws.onopen = () => {{
+      lastRxTs = Date.now();
       statusEl.textContent = "En directo (WebSocket)";
+      try {{ ws.send('{{"type":"ping"}}'); }} catch (_e) {{}}
     }};
     ws.onmessage = (ev) => {{
+      lastRxTs = Date.now();
       if (typeof ev.data === "string") {{
         let msg = null;
         try {{ msg = JSON.parse(ev.data); }} catch (_e) {{}}
         if (!msg) return;
+        if (msg.type === "pong") {{
+          return;
+        }}
+        if (msg.type === "ping") {{
+          try {{ ws.send('{{"type":"pong"}}'); }} catch (_e) {{}}
+          return;
+        }}
         if (msg.type === "reset") {{
-          queue.length = 0;
-          initChunk = null;
-          initAppended = false;
-          started = false;
-          vid.playbackRate = 1.0;
-          if (msUrl) {{
-            try {{ URL.revokeObjectURL(msUrl); }} catch (_e) {{}}
-            msUrl = null;
-          }}
-          ms = null;
-          sb = null;
-          vid.removeAttribute("src");
-          try {{ vid.load(); }} catch (_e) {{}}
+          resetMediaPipeline();
           if (msg.title) {{
             const tEl = document.getElementById("streamTitle");
             if (tEl) tEl.textContent = msg.title;
@@ -1689,6 +1768,10 @@ _WATCH_HTML_TEMPLATE = """<!DOCTYPE html>
             clearInterval(watchdogTimer);
             watchdogTimer = null;
           }}
+          if (pingTimer) {{
+            clearInterval(pingTimer);
+            pingTimer = null;
+          }}
           liveBadge.textContent = "FINALIZADA";
           endedBox.style.display = "flex";
           statusEl.textContent = "Transmisión finalizada.";
@@ -1705,11 +1788,11 @@ _WATCH_HTML_TEMPLATE = """<!DOCTYPE html>
       flushQueue();
     }};
     ws.onclose = () => {{
-      if (!ended) {{
+      if (!ended && activeWs === ws) {{
         statusEl.textContent = "Reconectando...";
-        setTimeout(() => {{
-          if (!ended) location.reload();
-        }}, 2000);
+        reconnectTimer = setTimeout(() => {{
+          if (!ended) reconnectInPlace("Reconectando...");
+        }}, 900);
       }}
     }};
   }}
@@ -1751,6 +1834,7 @@ class ScreenShareRelay:
         self._http_queues: set[asyncio.Queue[bytes | None]] = set()
         self._bytes_window = 0
         self._last_stats_ts = time.monotonic()
+        self.last_fragment_ts = time.monotonic()
         self._ended = False
 
         self._app = web.Application()
@@ -1777,7 +1861,9 @@ class ScreenShareRelay:
         self.splitter = Mp4FragmentSplitter(on_fragment=self._on_fragment_ready)
         self.init_ready = asyncio.Event()
         self._bytes_window = 0
-        self._last_stats_ts = time.monotonic()
+        now_rst = time.monotonic()
+        self._last_stats_ts = now_rst
+        self.last_fragment_ts = now_rst
         for q_set in (self._ws_queues, self._http_queues):
             for q in list(q_set):
                 while q.full():
@@ -1801,6 +1887,8 @@ class ScreenShareRelay:
     def _on_fragment_ready(self, frag: bytes) -> None:
         if self.splitter.init_segment is not None and not self.init_ready.is_set():
             self.init_ready.set()
+        now = time.monotonic()
+        self.last_fragment_ts = now
         self._bytes_window += len(frag)
         for q in list(self._ws_queues):
             if q.full():
@@ -1826,7 +1914,6 @@ class ScreenShareRelay:
                 q.put_nowait(frag)
             except asyncio.QueueFull:
                 pass
-        now = time.monotonic()
         if (now - self._last_stats_ts) >= 2.0:
             elapsed = max(0.5, now - self._last_stats_ts)
             kbps = int(round((self._bytes_window * 8) / elapsed / 1000.0))
@@ -1878,7 +1965,7 @@ class ScreenShareRelay:
 
     def _emit_viewer_stats(self) -> None:
         if self._on_stats is not None:
-            self._on_stats(self.viewer_count, 0)
+            self._on_stats(self.viewer_count, -1)
 
     async def _handle_watch(self, request: Any) -> Any:
         from aiohttp import web
@@ -1890,7 +1977,15 @@ class ScreenShareRelay:
             meta_esc=html.escape(f"{self.quality} · {self.fps} fps"),
             token_json=json.dumps(self.token),
         )
-        return web.Response(text=html_body, content_type="text/html", charset="utf-8")
+        return web.Response(
+            text=html_body,
+            content_type="text/html",
+            charset="utf-8",
+            headers={
+                "Cache-Control": "no-store, no-cache, must-revalidate",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     async def _handle_ws(self, request: Any) -> Any:
         from aiohttp import WSMsgType, web
@@ -1898,7 +1993,9 @@ class ScreenShareRelay:
         if not self._authorized(request):
             return web.Response(status=403, text="Token inválido.")
 
-        ws = web.WebSocketResponse(max_msg_size=1024 * 64, heartbeat=20.0)
+        ws = web.WebSocketResponse(max_msg_size=1024 * 64, heartbeat=15.0)
+        ws.headers["X-Accel-Buffering"] = "no"
+        ws.headers["Cache-Control"] = "no-store"
         await ws.prepare(request)
 
         try:
@@ -1916,18 +2013,35 @@ class ScreenShareRelay:
         self._ws_queues.add(q)
         self._emit_viewer_stats()
         next_dts: dict[int, int] = {}
+        send_lock = asyncio.Lock()
+
+        async def _safe_send_json(obj: dict[str, Any]) -> None:
+            async with send_lock:
+                if not ws.closed:
+                    await ws.send_json(obj)
+
+        async def _safe_send_bytes(buf: bytes) -> None:
+            async with send_lock:
+                if not ws.closed:
+                    await ws.send_bytes(buf)
 
         async def _drain_rx() -> None:
             try:
                 async for msg in ws:
-                    if msg.type in (WSMsgType.CLOSE, WSMsgType.ERROR):
+                    if msg.type == WSMsgType.TEXT:
+                        if "ping" in msg.data:
+                            try:
+                                await _safe_send_json({"type": "pong"})
+                            except Exception:
+                                pass
+                    elif msg.type in (WSMsgType.CLOSE, WSMsgType.ERROR):
                         break
             except Exception:
                 pass
 
         rx_task = asyncio.create_task(_drain_rx())
         try:
-            await ws.send_json(
+            await _safe_send_json(
                 {
                     "type": "meta",
                     "mime": self.splitter.codec_mime,
@@ -1938,10 +2052,10 @@ class ScreenShareRelay:
                     "encoder": self.encoder,
                 }
             )
-            await ws.send_bytes(self.splitter.init_segment)
+            await _safe_send_bytes(self.splitter.init_segment)
             latest_ws_init = self.splitter.latest_fragment
             if latest_ws_init is not None:
-                await ws.send_bytes(rewrite_moof_tfdt_gapless(latest_ws_init, next_dts))
+                await _safe_send_bytes(rewrite_moof_tfdt_gapless(latest_ws_init, next_dts))
 
             while not self._ended and not ws.closed:
                 get_task = asyncio.create_task(q.get())
@@ -1954,11 +2068,11 @@ class ScreenShareRelay:
                     break
                 frag = get_task.result()
                 if frag is None:
-                    await ws.send_json({"type": "ended"})
+                    await _safe_send_json({"type": "ended"})
                     break
                 if frag is _RESET_SENTINEL:
                     next_dts.clear()
-                    await ws.send_json(
+                    await _safe_send_json(
                         {
                             "type": "reset",
                             "title": self.title,
@@ -1975,9 +2089,9 @@ class ScreenShareRelay:
                             wait_init.cancel()
                         break
                     if self._ended or self.splitter.init_segment is None:
-                        await ws.send_json({"type": "ended"})
+                        await _safe_send_json({"type": "ended"})
                         break
-                    await ws.send_json(
+                    await _safe_send_json(
                         {
                             "type": "meta",
                             "mime": self.splitter.codec_mime,
@@ -1988,12 +2102,12 @@ class ScreenShareRelay:
                             "encoder": self.encoder,
                         }
                     )
-                    await ws.send_bytes(self.splitter.init_segment)
+                    await _safe_send_bytes(self.splitter.init_segment)
                     latest_reinit = self.splitter.latest_fragment
                     if latest_reinit is not None:
-                        await ws.send_bytes(rewrite_moof_tfdt_gapless(latest_reinit, next_dts))
+                        await _safe_send_bytes(rewrite_moof_tfdt_gapless(latest_reinit, next_dts))
                     continue
-                await ws.send_bytes(rewrite_moof_tfdt_gapless(frag, next_dts))
+                await _safe_send_bytes(rewrite_moof_tfdt_gapless(frag, next_dts))
         except Exception:
             pass
         finally:
@@ -2027,7 +2141,9 @@ class ScreenShareRelay:
             status=200,
             headers={
                 "Content-Type": "video/mp4",
-                "Cache-Control": "no-store, no-cache",
+                "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                "Pragma": "no-cache",
+                "X-Accel-Buffering": "no",
             },
         )
         await resp.prepare(request)
@@ -2054,6 +2170,233 @@ class ScreenShareRelay:
         return resp
 
 
+class ViewerLocalBridge:
+    """Puente loopback local que consume el WebSocket remoto con keepalive y reconexión continua para libmpv."""
+
+    def __init__(
+        self,
+        ws_url: str,
+        *,
+        on_ended: Callable[[], None] | None = None,
+        on_reset: Callable[[], None] | None = None,
+    ) -> None:
+        from aiohttp import web
+
+        self.ws_url = str(ws_url).strip()
+        self.token = secrets.token_urlsafe(12)
+        self._on_ended = on_ended
+        self._on_reset = on_reset
+
+        self._init_segment: bytes | None = None
+        self._init_mime: str = ""
+        self._latest_frag: bytes | None = None
+        self._init_ready = asyncio.Event()
+        self._queues: set[asyncio.Queue[bytes | None]] = set()
+        self._closed = False
+        self._ended = False
+        self._upstream_task: asyncio.Task[Any] | None = None
+
+        self._app = web.Application()
+        self._app.router.add_get("/live.mp4", self._handle_live_mp4)
+        self._runner: Any = None
+        self._site: Any = None
+        self.port: int = 0
+
+    @property
+    def local_stream_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/live.mp4?s={self.token}"
+
+    def _push_to_clients(self, item: bytes | None) -> None:
+        for q in list(self._queues):
+            if q.full():
+                while not q.empty():
+                    try:
+                        q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+            try:
+                q.put_nowait(item)
+            except asyncio.QueueFull:
+                pass
+
+    async def _upstream_loop(self) -> None:
+        import aiohttp
+        from aiohttp import WSMsgType
+
+        timeout_cfg = aiohttp.ClientTimeout(total=None, connect=8.0, sock_connect=8.0)
+        async with aiohttp.ClientSession(timeout=timeout_cfg) as session:
+            while not self._closed and not self._ended:
+                ping_task: asyncio.Task[Any] | None = None
+                try:
+                    async with session.ws_connect(
+                        self.ws_url,
+                        heartbeat=15.0,
+                        receive_timeout=6.0,
+                        max_msg_size=16 * 1024 * 1024,
+                    ) as ws:
+
+                        async def _send_pings() -> None:
+                            while not self._closed and not ws.closed:
+                                try:
+                                    await ws.send_json({"type": "ping"})
+                                except Exception:
+                                    break
+                                await asyncio.sleep(12.0)
+
+                        ping_task = asyncio.create_task(_send_pings())
+                        expecting_init = True
+                        async for msg in ws:
+                            if self._closed:
+                                break
+                            if msg.type == WSMsgType.TEXT:
+                                try:
+                                    obj = json.loads(msg.data)
+                                except Exception:
+                                    continue
+                                mtype = obj.get("type")
+                                if mtype == "pong":
+                                    continue
+                                if mtype == "meta":
+                                    new_mime = str(obj.get("mime") or "")
+                                    if (
+                                        self._init_mime
+                                        and new_mime
+                                        and new_mime != self._init_mime
+                                        and self._init_segment is not None
+                                    ):
+                                        self._init_segment = None
+                                        self._latest_frag = None
+                                        self._init_ready = asyncio.Event()
+                                        self._push_to_clients(_RESET_SENTINEL)
+                                        if self._on_reset is not None:
+                                            self._on_reset()
+                                    if new_mime:
+                                        self._init_mime = new_mime
+                                    expecting_init = True
+                                elif mtype == "reset":
+                                    self._init_segment = None
+                                    self._init_mime = ""
+                                    self._latest_frag = None
+                                    self._init_ready = asyncio.Event()
+                                    expecting_init = True
+                                    self._push_to_clients(_RESET_SENTINEL)
+                                    if self._on_reset is not None:
+                                        self._on_reset()
+                                elif mtype == "ended":
+                                    self._ended = True
+                                    self._init_ready.set()
+                                    self._push_to_clients(None)
+                                    if self._on_ended is not None:
+                                        self._on_ended()
+                                    return
+                            elif msg.type == WSMsgType.BINARY:
+                                data = bytes(msg.data)
+                                if not data:
+                                    continue
+                                is_init_box = expecting_init or (
+                                    b"moov" in data[:128] and b"moof" not in data[:32]
+                                )
+                                if is_init_box:
+                                    expecting_init = False
+                                    if self._init_segment is None:
+                                        self._init_segment = data
+                                        self._init_ready.set()
+                                else:
+                                    self._latest_frag = data
+                                    self._push_to_clients(data)
+                            elif msg.type in (WSMsgType.CLOSE, WSMsgType.ERROR):
+                                break
+                except aiohttp.WSServerHandshakeError as exc:
+                    if exc.status in (401, 403, 410):
+                        self._ended = True
+                        self._init_ready.set()
+                        self._push_to_clients(None)
+                        if self._on_ended is not None:
+                            self._on_ended()
+                        return
+                except Exception:
+                    pass
+                finally:
+                    if ping_task is not None and not ping_task.done():
+                        ping_task.cancel()
+                if not self._closed and not self._ended:
+                    await asyncio.sleep(0.35)
+
+    async def _handle_live_mp4(self, request: Any) -> Any:
+        from aiohttp import web
+
+        got = str(request.query.get("s") or "")
+        if not got or not hmac.compare_digest(got, self.token):
+            return web.Response(status=403, text="Forbidden")
+
+        try:
+            await asyncio.wait_for(self._init_ready.wait(), timeout=10.0)
+        except asyncio.TimeoutError:
+            return web.Response(status=503, text="Waiting for stream")
+
+        init_seg = self._init_segment
+        if self._closed or self._ended or init_seg is None:
+            return web.Response(status=410, text="Stream ended")
+
+        resp = web.StreamResponse(
+            status=200,
+            headers={
+                "Content-Type": "video/mp4",
+                "Cache-Control": "no-store, no-cache",
+            },
+        )
+        await resp.prepare(request)
+
+        q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=12)
+        self._queues.add(q)
+        next_dts: dict[int, int] = {}
+        try:
+            await resp.write(init_seg)
+            if self._latest_frag is not None:
+                await resp.write(rewrite_moof_tfdt_gapless(self._latest_frag, next_dts))
+            while not self._closed and not self._ended:
+                frag = await q.get()
+                if frag is None or frag is _RESET_SENTINEL:
+                    break
+                await resp.write(rewrite_moof_tfdt_gapless(frag, next_dts))
+        except Exception:
+            pass
+        finally:
+            self._queues.discard(q)
+        return resp
+
+    async def start(self) -> str:
+        from aiohttp import web
+
+        self._runner = web.AppRunner(self._app, access_log=None)
+        await self._runner.setup()
+        self._site = web.TCPSite(self._runner, "127.0.0.1", 0)
+        await self._site.start()
+        sockets = self._site._server.sockets  # type: ignore[attr-defined]
+        self.port = int(sockets[0].getsockname()[1])
+        self._upstream_task = asyncio.create_task(self._upstream_loop())
+        return self.local_stream_url
+
+    async def close(self) -> None:
+        self._closed = True
+        self._init_ready.set()
+        self._push_to_clients(None)
+        if self._upstream_task is not None and not self._upstream_task.done():
+            self._upstream_task.cancel()
+            try:
+                await self._upstream_task
+            except BaseException:
+                pass
+        self._upstream_task = None
+        if self._runner is not None:
+            try:
+                await self._runner.cleanup()
+            except Exception:
+                pass
+            self._runner = None
+            self._site = None
+
+
 class ScreenShareWorkerApp:
     """Bucle IPC asyncio del worker de compartida de pantalla."""
 
@@ -2064,12 +2407,18 @@ class ScreenShareWorkerApp:
         self._stop_event: asyncio.Event | None = None
 
         self._relay: ScreenShareRelay | None = None
+        self._viewer_bridge: ViewerLocalBridge | None = None
         self._ffmpeg_proc: subprocess.Popen[bytes] | None = None
         self._ffmpeg_reader_thread: threading.Thread | None = None
         self._ffmpeg_stderr_tail: list[str] = []
         self._wasapi: WasapiLoopbackCapture | None = None
         self._tunnel_proc: subprocess.Popen[str] | None = None
         self._sharing = False
+        self._op_in_progress = False
+        self._use_tunnel_active = False
+        self._cloudflared_path: Path | None = None
+        self._last_auto_heal_ts = 0.0
+        self._last_tunnel_heal_ts = 0.0
         self._base_url = ""
         self._port = 0
         self._current_opts: dict[str, Any] = {}
@@ -2139,6 +2488,85 @@ class ScreenShareWorkerApp:
                     pass
         return pids
 
+    async def _auto_heal_capture_if_needed(self) -> None:
+        if self._op_in_progress or not self._sharing or self._relay is None:
+            return
+        now = time.monotonic()
+        ff_dead = self._ffmpeg_proc is None or self._ffmpeg_proc.poll() is not None
+        frag_stalled = (now - self._relay.last_fragment_ts) > 6.0
+        if (ff_dead or frag_stalled) and (now - self._last_auto_heal_ts) >= 8.0:
+            self._last_auto_heal_ts = now
+            self._op_in_progress = True
+            try:
+                ffmpeg_path = _find_binary("ffmpeg.exe")
+                if ffmpeg_path is not None and self._relay is not None and self._sharing:
+                    opts = dict(self._current_opts)
+                    src_id = str(opts.get("source_id") or "monitor:0")
+                    qual = str(opts.get("quality") or "720p")
+                    fps_n = int(opts.get("fps") or 30)
+                    inc_a = bool(opts.get("include_audio", True))
+                    excl_p = int(opts.get("exclude_pid") or 0)
+                    ttl = str(opts.get("title") or "")
+                    src_d, resolved_title = await self._resolve_source_dict(src_id, ttl)
+                    enc = await asyncio.to_thread(probe_best_encoder, ffmpeg_path)
+                    self._stop_ffmpeg_only()
+                    self._relay.reset_stream(
+                        title=resolved_title,
+                        quality=qual,
+                        fps=fps_n,
+                        encoder=enc,
+                    )
+                    await self._launch_capture_with_fallback(
+                        ffmpeg_path,
+                        self._relay,
+                        source=src_d,
+                        source_id=src_id,
+                        quality=qual,
+                        fps=fps_n,
+                        encoder=enc,
+                        include_audio=inc_a,
+                        exclude_pid=excl_p,
+                    )
+            except Exception:
+                pass
+            finally:
+                self._op_in_progress = False
+
+        if (
+            not self._op_in_progress
+            and self._sharing
+            and self._use_tunnel_active
+            and self._cloudflared_path is not None
+            and self._tunnel_proc is not None
+            and self._tunnel_proc.poll() is not None
+            and (now - self._last_tunnel_heal_ts) >= 10.0
+        ):
+            self._last_tunnel_heal_ts = now
+            self._op_in_progress = True
+            try:
+                new_base = await self._start_cloudflared(self._cloudflared_path, self._port)
+                if self._sharing and self._relay is not None and new_base:
+                    self._base_url = new_base
+                    opts = dict(self._current_opts)
+                    payload = self._build_sharing_payload(
+                        relay=self._relay,
+                        base_url=new_base,
+                        port=self._port,
+                        source_id=str(opts.get("source_id") or "monitor:0"),
+                        title=str(opts.get("title") or self._relay.title),
+                        quality=str(opts.get("quality") or self._relay.quality),
+                        fps=int(opts.get("fps") or self._relay.fps),
+                        encoder=self._relay.encoder,
+                        include_audio=bool(opts.get("include_audio", True)),
+                        audio_excludes_discord=False,
+                        reconfigured=True,
+                    )
+                    self.emit_event("state", payload)
+            except Exception:
+                pass
+            finally:
+                self._op_in_progress = False
+
     def _start_ram_reporter(self) -> None:
         self._stop_ram_reporter()
 
@@ -2153,6 +2581,7 @@ class ScreenShareWorkerApp:
             while self._sharing:
                 try:
                     tick += 1
+                    await self._auto_heal_capture_if_needed()
                     ws, priv = get_process_memory_mb()
                     child_pids = self._active_child_pids()
                     for pid in child_pids:
@@ -2181,8 +2610,33 @@ class ScreenShareWorkerApp:
         if task is not None and not task.done():
             task.cancel()
 
+    async def _stop_viewer_bridge(self) -> None:
+        vb = self._viewer_bridge
+        self._viewer_bridge = None
+        if vb is not None:
+            try:
+                await vb.close()
+            except Exception:
+                pass
+
+    async def _start_viewer_bridge(self, req: dict[str, Any]) -> dict[str, Any]:
+        ws_url = str(req.get("ws_url") or "").strip()
+        if not ws_url.startswith(("ws://", "wss://")):
+            raise RuntimeError("URL WebSocket inválida para visor.")
+        await self._stop_viewer_bridge()
+        bridge = ViewerLocalBridge(
+            ws_url,
+            on_ended=lambda: self.emit_event("viewer_ended", {}),
+            on_reset=lambda: self.emit_event("viewer_reset", {}),
+        )
+        local_url = await bridge.start()
+        self._viewer_bridge = bridge
+        return {"local_stream_url": local_url, "port": bridge.port}
+
     async def _stop_share(self, *, emit_idle: bool = True) -> None:
         self._sharing = False
+        self._use_tunnel_active = False
+        self._cloudflared_path = None
         self._stop_ram_reporter()
         self._stop_capture_procs()
         self._base_url = ""
@@ -2278,7 +2732,20 @@ class ScreenShareWorkerApp:
     async def _start_cloudflared(self, cloudflared_path: Path, port: int) -> str:
         flags = _no_window_creationflags()
         last_exc: Exception | None = None
-        for extra_args, timeout_s in ((["--protocol", "http2"], 14.0), ([], 16.0)):
+        for extra_args, timeout_s in (
+            (
+                [
+                    "--protocol",
+                    "http2",
+                    "--proxy-tcp-keepalive",
+                    "15s",
+                    "--proxy-keepalive-timeout",
+                    "5m",
+                ],
+                14.0,
+            ),
+            ([], 16.0),
+        ):
             proc = subprocess.Popen(
                 [
                     str(cloudflared_path),
@@ -2534,7 +3001,7 @@ class ScreenShareWorkerApp:
         def _on_relay_stats(viewers: int, kbps: int) -> None:
             nonlocal last_viewers, last_kbps
             last_viewers = viewers
-            if kbps > 0:
+            if kbps >= 0:
                 last_kbps = kbps
             cur_opts = self._current_opts
             self.emit_event(
@@ -2584,6 +3051,10 @@ class ScreenShareWorkerApp:
                 raise
 
         self._base_url = base_url
+        self._use_tunnel_active = bool(use_tunnel and cloudflared_path is not None)
+        self._cloudflared_path = cloudflared_path if self._use_tunnel_active else None
+        self._last_auto_heal_ts = time.monotonic()
+        self._last_tunnel_heal_ts = time.monotonic()
         self._current_opts = {
             "source_id": source_id,
             "quality": quality,
@@ -2635,19 +3106,24 @@ class ScreenShareWorkerApp:
         encoder = await asyncio.to_thread(probe_best_encoder, ffmpeg_path)
         relay = self._relay
 
-        self._stop_ffmpeg_only()
-        relay.reset_stream(title=title, quality=quality, fps=fps, encoder=encoder)
-        audio_excludes_discord = await self._launch_capture_with_fallback(
-            ffmpeg_path,
-            relay,
-            source=source,
-            source_id=source_id,
-            quality=quality,
-            fps=fps,
-            encoder=encoder,
-            include_audio=include_audio,
-            exclude_pid=exclude_pid,
-        )
+        self._op_in_progress = True
+        try:
+            self._stop_ffmpeg_only()
+            relay.reset_stream(title=title, quality=quality, fps=fps, encoder=encoder)
+            audio_excludes_discord = await self._launch_capture_with_fallback(
+                ffmpeg_path,
+                relay,
+                source=source,
+                source_id=source_id,
+                quality=quality,
+                fps=fps,
+                encoder=encoder,
+                include_audio=include_audio,
+                exclude_pid=exclude_pid,
+            )
+        finally:
+            self._op_in_progress = False
+            self._last_auto_heal_ts = time.monotonic()
 
         self._current_opts = {
             "source_id": source_id,
@@ -2696,12 +3172,23 @@ class ScreenShareWorkerApp:
                 if req_id is not None:
                     self.emit_result(req_id, True, data)
                 return
+            if cmd == "start_viewer_proxy":
+                vdata = await self._start_viewer_bridge(req)
+                if req_id is not None:
+                    self.emit_result(req_id, True, vdata)
+                return
+            if cmd == "stop_viewer_proxy":
+                await self._stop_viewer_bridge()
+                if req_id is not None:
+                    self.emit_result(req_id, True, None)
+                return
             if cmd == "stop":
                 await self._stop_share(emit_idle=True)
                 if req_id is not None:
                     self.emit_result(req_id, True, None)
                 return
             if cmd == "shutdown":
+                await self._stop_viewer_bridge()
                 await self._stop_share(emit_idle=False)
                 if req_id is not None:
                     self.emit_result(req_id, True, None)
@@ -2744,6 +3231,7 @@ class ScreenShareWorkerApp:
         t.start()
 
         await self._stop_event.wait()
+        await self._stop_viewer_bridge()
         await self._stop_share(emit_idle=False)
 
 

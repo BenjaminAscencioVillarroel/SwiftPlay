@@ -212,6 +212,8 @@ class ScreenShareService(QObject):
     worker_ram_updated = Signal(float, float)
     error_occurred = Signal(str)
     warning_occurred = Signal(str)
+    viewer_ended = Signal()
+    viewer_reset = Signal()
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -222,6 +224,7 @@ class ScreenShareService(QObject):
         self._req_seq = 0
         self._pending: dict[int, Future[Any]] = {}
         self._state = "idle"
+        self._viewer_proxy_active = False
         self._active_info: dict[str, Any] = {}
         self._child_pids: list[int] = []
         _ACTIVE_SCREEN_SERVICES.add(self)
@@ -372,6 +375,11 @@ class ScreenShareService(QObject):
                 self.error_occurred.emit(str(data.get("message") or "Error de pantalla compartida"))
             elif event == "warning" and isinstance(data, dict):
                 self.warning_occurred.emit(str(data.get("message") or ""))
+            elif event == "viewer_ended":
+                self._viewer_proxy_active = False
+                self.viewer_ended.emit()
+            elif event == "viewer_reset":
+                self.viewer_reset.emit()
         except RuntimeError:
             pass
 
@@ -476,7 +484,37 @@ class ScreenShareService(QObject):
             return dict(res) if isinstance(res, dict) else None
         return None
 
-    def stop_share(self) -> None:
+    def start_viewer_proxy(
+        self,
+        ws_url: str,
+        *,
+        await_result: bool = False,
+        timeout: float = 10.0,
+    ) -> Future[Any] | dict[str, Any] | None:
+        self._viewer_proxy_active = True
+        fut = self._send_command(
+            "start_viewer_proxy",
+            {"ws_url": str(ws_url)},
+            spawn=True,
+            await_result=True,
+        )
+        if await_result:
+            if fut is None:
+                return None
+            res = fut.result(timeout=timeout)
+            return dict(res) if isinstance(res, dict) else None
+        return fut
+
+    def stop_viewer_proxy(self) -> None:
+        self._viewer_proxy_active = False
+        if not self.is_worker_running:
+            return
+        if self._state != "sharing":
+            self._kill_worker_process(emit_idle=False)
+            return
+        self._send_command("stop_viewer_proxy", spawn=False, await_result=False)
+
+    def _kill_worker_process(self, *, emit_idle: bool = True) -> None:
         proc: subprocess.Popen[str] | None = None
         with self._lock:
             proc = self._proc
@@ -511,14 +549,25 @@ class ScreenShareService(QObject):
                         pass
         self._fail_pending("Compartida de pantalla detenida.")
         self._state = "idle"
+        self._viewer_proxy_active = False
         self._active_info = {}
-        if not self._closed:
+        if emit_idle and not self._closed:
             try:
                 self.worker_ram_updated.emit(0.0, 0.0)
                 self.state_changed.emit("idle", {})
             except RuntimeError:
                 pass
 
+    def stop_share(self) -> None:
+        if self._viewer_proxy_active and self.is_worker_running:
+            self._state = "idle"
+            self._active_info = {}
+            with self._lock:
+                self._child_pids = []
+            self._send_command("stop", spawn=False, await_result=False)
+            return
+        self._kill_worker_process(emit_idle=True)
+
     def close(self) -> None:
         self._closed = True
-        self.stop_share()
+        self._kill_worker_process(emit_idle=False)

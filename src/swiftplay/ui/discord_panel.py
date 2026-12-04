@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from concurrent.futures import Future
 from datetime import datetime
 import html
 import math
@@ -2304,6 +2305,7 @@ class DiscordVoicePanel(QWidget):
     screen_viewer_volume_hud_requested = Signal(int)
     screen_viewer_mouse_moved = Signal()
     screen_viewer_state_updated = Signal(str, int, bool)  # title, effective_vol, muted
+    _viewer_proxy_resolved = Signal(int, str, str)  # gen, play_url, fallback_url
 
     _LIST_AVATAR_SIZE = QSize(28, 28)
 
@@ -2418,9 +2420,14 @@ class DiscordVoicePanel(QWidget):
         self._screen_viewer_volume = 80
         self._screen_viewer_prev_vol = 80
         self._screen_viewer_stream_url = ""
+        self._screen_viewer_effective_url = ""
         self._screen_viewer_watch_url = ""
         self._screen_viewer_author_id = ""
         self._screen_viewer_rev = 0
+        self._screen_viewer_open_gen = 0
+        self._screen_viewer_last_pos = -1.0
+        self._screen_viewer_last_advance_ts = 0.0
+        self._screen_viewer_last_reload_ts = 0.0
         self._screen_player: MediaPlayer | None = None
         self._screen_refresh_timer = QTimer(self)
         self._screen_refresh_timer.setSingleShot(True)
@@ -2430,6 +2437,9 @@ class DiscordVoicePanel(QWidget):
         self._screen_post_reinit_timer.setSingleShot(True)
         self._screen_post_reinit_timer.setInterval(150)
         self._screen_post_reinit_timer.timeout.connect(self._post_reinit_screen_redraw)
+        self._screen_watchdog_timer = QTimer(self)
+        self._screen_watchdog_timer.setInterval(2500)
+        self._screen_watchdog_timer.timeout.connect(self._on_screen_viewer_watchdog)
 
         # Estado de acordeones y vista exclusiva central (Voz o Chat)
         self._channels_visible = True
@@ -3482,6 +3492,9 @@ class DiscordVoicePanel(QWidget):
         self.screen_share_svc.worker_ram_updated.connect(self._on_screen_share_worker_ram)
         self.screen_share_svc.error_occurred.connect(self._on_screen_share_error)
         self.screen_share_svc.warning_occurred.connect(lambda msg: self.toast_requested.emit(msg))
+        self.screen_share_svc.viewer_ended.connect(self._on_viewer_proxy_ended)
+        self.screen_share_svc.viewer_reset.connect(self._on_viewer_proxy_reset)
+        self._viewer_proxy_resolved.connect(self._on_viewer_proxy_resolved)
         self.screen_share_announced.connect(self._on_screen_share_announced)
         if self._thumb_cache is not None:
             self._thumb_cache.ready.connect(self._on_member_avatar_ready)
@@ -7220,10 +7233,92 @@ class DiscordVoicePanel(QWidget):
                 parent=self,
             )
             self._screen_player.vo_error_detected.connect(self._on_screen_player_vo_error)
+            self._screen_player.track_ended.connect(self._on_screen_player_stream_ended)
+            self._screen_player.error_occurred.connect(self._on_screen_player_stream_error)
             self._screen_player.wheel_scrolled.connect(self._on_screen_viewer_wheel)
             self._screen_player.mouse_moved.connect(self.screen_viewer_mouse_moved.emit)
             self._screen_player.double_clicked.connect(self.toggle_screen_viewer_fullscreen)
         return self._screen_player
+
+    @staticmethod
+    def _derive_ws_url_from_share(stream_url: str, watch_url: str = "") -> str:
+        candidate = (watch_url or stream_url or "").strip()
+        if not candidate.startswith(("https://", "http://")):
+            return ""
+        ws_base = candidate.replace("https://", "wss://", 1).replace("http://", "ws://", 1)
+        ws_base = ws_base.replace("/watch?", "/ws?", 1).replace("/stream.mp4?", "/ws?", 1)
+        return ws_base if "/ws?" in ws_base else ""
+
+    def _reload_active_screen_viewer(self) -> None:
+        if not self._screen_viewer_active or self._screen_player is None:
+            return
+        now = time.monotonic()
+        if (now - self._screen_viewer_last_reload_ts) < 2.5:
+            return
+        target_url = self._screen_viewer_effective_url or self._screen_viewer_stream_url
+        if not target_url:
+            return
+        self._screen_viewer_last_reload_ts = now
+        self._screen_viewer_last_pos = -1.0
+        self._screen_viewer_last_advance_ts = now
+        self._screen_player.play_stream(target_url, is_live=True, low_latency=True)
+        self.schedule_screen_viewer_refresh(60)
+
+    def _on_screen_player_stream_ended(self) -> None:
+        if not self._screen_viewer_active:
+            return
+        QTimer.singleShot(350, self._reload_active_screen_viewer)
+
+    def _on_screen_player_stream_error(self, _msg: str) -> None:
+        if not self._screen_viewer_active:
+            return
+        QTimer.singleShot(600, self._reload_active_screen_viewer)
+
+    def _on_viewer_proxy_ended(self) -> None:
+        if self._screen_viewer_active and not self._screen_viewer_is_local_preview:
+            self._close_screen_share_viewer()
+            self.toast_requested.emit("La transmisión de pantalla ha finalizado.")
+
+    def _on_viewer_proxy_reset(self) -> None:
+        if self._screen_viewer_active and not self._screen_viewer_is_local_preview:
+            self._screen_viewer_last_reload_ts = 0.0
+            QTimer.singleShot(180, self._reload_active_screen_viewer)
+
+    def _on_viewer_proxy_resolved(self, gen: int, local_url: str, fallback_url: str) -> None:
+        if not self._screen_viewer_active or gen != self._screen_viewer_open_gen:
+            return
+        chosen = (local_url or fallback_url).strip()
+        if not chosen:
+            return
+        self._screen_viewer_effective_url = chosen
+        now = time.monotonic()
+        self._screen_viewer_last_pos = -1.0
+        self._screen_viewer_last_advance_ts = now
+        self._screen_viewer_last_reload_ts = now
+        player = self._ensure_screen_player()
+        player.play_stream(chosen, is_live=True, low_latency=True)
+        self.schedule_screen_viewer_refresh(60)
+
+    def _on_screen_viewer_watchdog(self) -> None:
+        if not self._screen_viewer_active or self._screen_player is None:
+            return
+        now = time.monotonic()
+        if (now - self._screen_viewer_last_reload_ts) < 6.0:
+            return
+        if not self._screen_player.is_loaded:
+            return
+        try:
+            pos = self._screen_player.get_property("time-pos")
+        except Exception:
+            pos = None
+        if pos is not None:
+            pos_f = float(pos)
+            if abs(pos_f - self._screen_viewer_last_pos) >= 0.04:
+                self._screen_viewer_last_pos = pos_f
+                self._screen_viewer_last_advance_ts = now
+                return
+        if (now - self._screen_viewer_last_advance_ts) >= 6.5:
+            self._reload_active_screen_viewer()
 
     def _emit_screen_viewer_state(self) -> None:
         title = (
@@ -7316,12 +7411,19 @@ class DiscordVoicePanel(QWidget):
         title = str(payload.get("title") or "").strip()
         header = title or (f"Pantalla de {author}" if author else "Pantalla compartida")
 
+        self._screen_viewer_open_gen += 1
+        open_gen = self._screen_viewer_open_gen
         self._screen_viewer_stream_url = stream_url
+        self._screen_viewer_effective_url = stream_url
         self._screen_viewer_watch_url = watch_url
         self._screen_viewer_author_id = str(payload.get("author_id") or "").strip()
         self._screen_viewer_rev = int(payload.get("rev") or 1)
         self._screen_viewer_active = True
         self._screen_viewer_is_local_preview = bool(payload.get("is_local_preview", False))
+        now_open = time.monotonic()
+        self._screen_viewer_last_pos = -1.0
+        self._screen_viewer_last_advance_ts = now_open
+        self._screen_viewer_last_reload_ts = now_open
         if "start_muted" in payload:
             self._screen_viewer_muted = bool(payload.get("start_muted"))
         elif not self._screen_viewer_is_local_preview:
@@ -7342,7 +7444,34 @@ class DiscordVoicePanel(QWidget):
         self.screen_viewer_vol_slider.blockSignals(True)
         self.screen_viewer_vol_slider.setValue(eff_vol)
         self.screen_viewer_vol_slider.blockSignals(False)
-        player.play_stream(stream_url, is_live=True, low_latency=True)
+
+        use_ws_bridge = (
+            not self._screen_viewer_is_local_preview
+            and "127.0.0.1" not in stream_url
+            and stream_url.startswith(("https://", "http://"))
+        )
+        ws_url = self._derive_ws_url_from_share(stream_url, watch_url) if use_ws_bridge else ""
+        if ws_url:
+            fut = self.screen_share_svc.start_viewer_proxy(ws_url, await_result=False)
+            if isinstance(fut, Future):
+                def _on_proxy_done(f: Future[Any], g: int = open_gen, fb: str = stream_url) -> None:
+                    local_u = ""
+                    try:
+                        res = f.result()
+                        if isinstance(res, dict):
+                            local_u = str(res.get("local_stream_url") or "")
+                    except Exception:
+                        local_u = ""
+                    self._viewer_proxy_resolved.emit(g, local_u, fb)
+
+                fut.add_done_callback(_on_proxy_done)
+            else:
+                player.play_stream(stream_url, is_live=True, low_latency=True)
+        else:
+            player.play_stream(stream_url, is_live=True, low_latency=True)
+
+        if not self._screen_watchdog_timer.isActive():
+            self._screen_watchdog_timer.start()
         self._sync_screen_share_icons()
         self._emit_screen_viewer_state()
         self.schedule_screen_viewer_refresh(45)
@@ -7350,21 +7479,31 @@ class DiscordVoicePanel(QWidget):
     def _close_screen_share_viewer(self) -> None:
         self._screen_refresh_timer.stop()
         self._screen_post_reinit_timer.stop()
+        self._screen_watchdog_timer.stop()
+        self._screen_viewer_open_gen += 1
         was_fs = self._screen_viewer_fullscreen
+        was_remote = self._screen_viewer_active and not self._screen_viewer_is_local_preview
         self._screen_viewer_active = False
         self._screen_viewer_is_local_preview = False
         self._screen_viewer_theater = False
         self._screen_viewer_fullscreen = False
         self._screen_viewer_pre_fs_theater = False
         self._screen_viewer_stream_url = ""
+        self._screen_viewer_effective_url = ""
         self._screen_viewer_watch_url = ""
         self._screen_viewer_author_id = ""
         self._screen_viewer_rev = 0
+        self._screen_viewer_last_pos = -1.0
         if self._screen_player is not None:
             self._screen_player.set_mouse_tracking(False)
             self._screen_player.set_cursor_autohide("no")
             try:
                 self._screen_player.unload()
+            except Exception:
+                pass
+        if was_remote:
+            try:
+                self.screen_share_svc.stop_viewer_proxy()
             except Exception:
                 pass
         if self._pre_theater_chrome or was_fs:

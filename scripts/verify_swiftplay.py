@@ -738,10 +738,21 @@ def test_live_extraction() -> tuple[ResolvedStream, ResolvedStream]:
     tw_streams = tw.get_top_streams(limit=5, language="ALL")
     assert len(tw_streams) >= 1, "Twitch no devolvió streams en vivo"
     assert all(s.kind == "twitch" and s.is_live for s in tw_streams)
-    tw_hls = tw.resolve_live_stream(tw_streams[0].video_id, quality="360p")
+    tw_hls = None
+    tw_picked = tw_streams[0]
+    for _tw_cand in tw_streams:
+        try:
+            tw_hls = tw.resolve_live_stream(_tw_cand.video_id, quality="360p")
+            tw_picked = _tw_cand
+            break
+        except Exception as _tw_exc:
+            if "geoblock" in str(_tw_exc).lower() or "403" in str(_tw_exc):
+                continue
+            raise
+    assert tw_hls is not None, "Todos los canales top de Twitch estaban geobloqueados"
     assert tw_hls.primary_url.startswith("http"), "URL HLS de Twitch inválida"
     assert ".m3u8" in tw_hls.primary_url.lower(), f"Se esperaba playlist .m3u8, recibido: {tw_hls.primary_url}"
-    print(f"   Twitch en vivo sin sesión OK ({len(tw_streams)} canales, ej: {tw_streams[0].author} -> HLS listo).")
+    print(f"   Twitch en vivo sin sesión OK ({len(tw_streams)} canales, ej: {tw_picked.author} -> HLS listo).")
 
     kick_svc = KickService()
     try:
@@ -3127,6 +3138,21 @@ def test_gui_and_libmpv_smoke(
                 win._render_queue()
                 win._sync_watchparty_bar()
 
+            # Verificar ruta rápida O(1) e incremental en MusicNowPlayingPanel.render_queue (cero recreación al cambiar pista)
+            _q_test_items = [
+                MediaItem(f"q_perf_{k}", f"Tema {k}", "Artista", "3:00", 180, "", "music")
+                for k in range(4)
+            ]
+            win.music_panel.render_queue(_q_test_items[:3], 0, lambda _vid: False)
+            _rows_snap_0 = list(win.music_panel._queue_rows)
+            assert len(_rows_snap_0) == 3 and _rows_snap_0[0]._is_current and not _rows_snap_0[1]._is_current
+            win.music_panel.render_queue(_q_test_items[:3], 1, lambda _vid: False)
+            assert list(win.music_panel._queue_rows) == _rows_snap_0, "Cambiar índice en cola no debe recrear MusicRowWidget"
+            assert not _rows_snap_0[0]._is_current and _rows_snap_0[1]._is_current
+            win.music_panel.render_queue(_q_test_items, 1, lambda _vid: False)
+            assert win.music_panel._queue_rows[:3] == _rows_snap_0 and len(win.music_panel._queue_rows) == 4
+            win._render_queue()
+
             wp_pnl.set_friends_data([])
             win._switch_page(win.PAGE_DISCORD)
 
@@ -4610,7 +4636,13 @@ def test_discord_voice_bridge() -> None:
             "Ctrl+Alt+F8",
             mute_force_priority=True,
         )
+        import threading as _hk_threading
         assert st_hk["mute"] in ("global_hook", "global_os")
+        if st_hk["mute"] == "global_hook":
+            assert hk_filter._ll_thread is not None and hk_filter._ll_thread.is_alive()
+            assert hk_filter._ll_thread.ident != _hk_threading.get_ident(), (
+                "WH_KEYBOARD_LL debe correr en su propio hilo Win32 aislado, nunca en el hilo GUI"
+            )
         assert st_hk["deafen"] == "disabled"
         assert st_hk["hangup"] == "invalid"
         assert st_hk["share_start"] in ("global_hook", "global_os", "conflict")
@@ -4618,6 +4650,10 @@ def test_discord_voice_bridge() -> None:
         hk_filter.set_suspended(True)
         hk_filter.set_suspended(False)
         hk_filter.unregister()
+        assert hk_filter._ll_thread is None and hk_filter._ll_hook is None
+        import inspect as _hk_insp
+        from swiftplay.ytdlp_worker import YtdlpWorkerClient as _YtdlpWC
+        assert "BELOW_NORMAL_PRIORITY_CLASS" in _hk_insp.getsource(_YtdlpWC._spawn)
 
         for legacy_val, expected_val in (
             ("high", "ai"),
@@ -5882,6 +5918,7 @@ with urllib.request.urlopen(info["local_watch_url"], timeout=5) as r:
     assert "MediaSource" in body and "WebSocket" in body
     assert "maintainPlayback" in body and "playbackRate" in body and "end - 0.15" not in body
     assert "lastStart" in body and "Math.max(lastStart" in body
+    assert "reconnectInPlace" in body and '"ping"' in body and "location.reload" not in body
 
 with urllib.request.urlopen(info["local_stream_url"], timeout=6) as r:
     assert r.status == 200
@@ -5897,6 +5934,14 @@ async def check_ws():
         assert isinstance(init_seg, (bytes, bytearray)) and b"moov" in init_seg
         frag = await asyncio.wait_for(ws.recv(), timeout=5)
         assert isinstance(frag, (bytes, bytearray)) and b"moof" in frag
+        await ws.send('{"type":"ping"}')
+        got_pong = False
+        for _ in range(12):
+            f_p = await asyncio.wait_for(ws.recv(), timeout=5)
+            if isinstance(f_p, str) and json.loads(f_p).get("type") == "pong":
+                got_pong = True
+                break
+        assert got_pong, "El relay WS debe responder pong al keepalive ping del cliente"
         print("READY_RECONFIG", flush=True)
         got_reset = False
         got_new_meta = False
@@ -5963,6 +6008,22 @@ print("SCREEN_SHARE_RELAY_OK")
         assert ss_proc.returncode == 0 and "SCREEN_SHARE_RELAY_OK" in ss_out, (
             f"Falló prueba de relay/reconfigure de compartida de pantalla: {ss_out}\n{ss_err}"
         )
+        # Verificar ViewerLocalBridge (puente WS -> HTTP loopback con 0 MB al cerrar visor)
+        from swiftplay.ui.discord_panel import DiscordVoicePanel as _DPCls
+        assert _DPCls._derive_ws_url_from_share("https://abc-12.trycloudflare.com/stream.mp4?t=Tok1") == "wss://abc-12.trycloudflare.com/ws?t=Tok1"
+        v_only_svc = ScreenShareService()
+        try:
+            vp_info = v_only_svc.start_viewer_proxy(reconf["ws_url"], await_result=True, timeout=10.0)
+            assert isinstance(vp_info, dict) and "127.0.0.1" in str(vp_info.get("local_stream_url") or "")
+            import urllib.request as _v_ureq
+            with _v_ureq.urlopen(vp_info["local_stream_url"], timeout=8) as vr:
+                assert vr.status == 200
+                v_chunk = vr.read(65536)
+                assert b"ftyp" in v_chunk and b"moov" in v_chunk and b"moof" in v_chunk
+            v_only_svc.stop_viewer_proxy()
+            assert not v_only_svc.is_worker_running, "stop_viewer_proxy sin compartir debe apagar el worker a 0 MB"
+        finally:
+            v_only_svc.close()
         from swiftplay.windows_os import get_pid_memory_mb
         self_ws, self_priv = get_pid_memory_mb(os.getpid())
         assert self_ws > 0.0 and self_priv > 0.0

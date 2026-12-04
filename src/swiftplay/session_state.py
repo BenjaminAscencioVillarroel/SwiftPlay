@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -11,6 +12,7 @@ from swiftplay.models import MediaItem
 from swiftplay.paths import SESSION_STATE_PATH
 
 _MAX_PERSISTED_QUEUE = 15
+_SESSION_SAVE_LOCK = threading.Lock()
 
 
 def _safe_float(value: object, default: float = 0.0) -> float:
@@ -139,9 +141,10 @@ def save_session_state(state: SessionState, path: Path = SESSION_STATE_PATH) -> 
         "queue_index": q_idx,
     }
 
-    tmp_path = path.with_suffix(".json.tmp")
-    tmp_path.write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    tmp_path.replace(path)
+    with _SESSION_SAVE_LOCK:
+        tmp_path = path.with_suffix(".json.tmp")
+        tmp_path.write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        tmp_path.replace(path)

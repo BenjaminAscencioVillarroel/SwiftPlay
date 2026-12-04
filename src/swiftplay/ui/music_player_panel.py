@@ -58,6 +58,9 @@ class _MusicStageArea(QWidget):
         self.update()
 
     def _on_pulse_tick(self) -> None:
+        win = self.window()
+        if not self.isVisible() or (win is not None and (win.isMinimized() or not win.isVisible())):
+            return
         self._pulse_phase = (self._pulse_phase + 0.08) % (2.0 * math.pi)
         self.update()
 
@@ -143,6 +146,8 @@ class MusicNowPlayingPanel(QWidget):
         self._radio_loading = False
         self._is_playing = False
         self._queue_rows: list[MusicRowWidget] = []
+        self._rendered_queue_ids: list[str] = []
+        self._rendered_current_idx: int = -1
         self._queue_scroll_anim: QPropertyAnimation | None = None
 
         root = QVBoxLayout(self)
@@ -416,6 +421,28 @@ class MusicNowPlayingPanel(QWidget):
                 self.queue_lay.removeWidget(w)
                 w.deleteLater()
         self._queue_rows.clear()
+        self._rendered_queue_ids.clear()
+        self._rendered_current_idx = -1
+
+    def _create_queue_row(
+        self, idx: int, it: MediaItem, is_saved: bool, is_cur: bool
+    ) -> MusicRowWidget:
+        row = MusicRowWidget(
+            item=it,
+            in_my_music=is_saved,
+            thumb_cache=self._thumb_cache,
+            palette=self._palette,
+            show_enqueue=False,
+            show_remove=True,
+            is_current=is_cur,
+            compact=True,
+        )
+        row.play_requested.connect(lambda _it, i=idx: self.queue_index_requested.emit(i))
+        row.artist_clicked.connect(self.artist_clicked.emit)
+        row.my_music_toggled.connect(self.my_music_toggled.emit)
+        row.download_requested.connect(self.download_requested.emit)
+        row.remove_requested.connect(self.remove_from_queue_requested.emit)
+        return row
 
     def render_queue(
         self,
@@ -423,42 +450,72 @@ class MusicNowPlayingPanel(QWidget):
         current_index: int,
         is_saved_fn: Callable[[str], bool],
     ) -> None:
-        self.clear_queue_widgets()
-
         n = len(queue)
-        self.empty_lbl.setVisible(n == 0)
         if n == 0:
+            self.clear_queue_widgets()
+            self.empty_lbl.setVisible(True)
             self.queue_info_lbl.setText("Cola vacía")
             return
 
+        self.empty_lbl.setVisible(False)
         mode_txt = "Radio infinita" if self._autoplay_enabled else "Cola manual"
         self.queue_info_lbl.setText(f"Reproduciendo desde {mode_txt} • {n} canciones")
 
-        current_row: MusicRowWidget | None = None
+        new_ids = [it.video_id for it in queue]
+        old_len = len(self._rendered_queue_ids)
+
+        # Ruta rápida O(1): la cola no cambió (cambio de canción normal), actualizar solo filas afectada/nueva
+        if new_ids == self._rendered_queue_ids and len(self._queue_rows) == n:
+            if 0 <= self._rendered_current_idx < n and self._rendered_current_idx != current_index:
+                self._queue_rows[self._rendered_current_idx].set_current(False)
+            current_row: MusicRowWidget | None = None
+            if 0 <= current_index < n:
+                current_row = self._queue_rows[current_index]
+                current_row.set_current(True)
+                current_row.set_playing_indicator(self._is_playing)
+            self._rendered_current_idx = current_index
+            if current_row is not None and self.isVisible():
+                target = current_row
+                QTimer.singleShot(40, lambda: self._scroll_to_row(target))
+            return
+
+        # Ruta incremental: solo se añadieron canciones nuevas al final (ej. extensión de Radio infinita)
+        if (
+            0 < old_len < n
+            and len(self._queue_rows) == old_len
+            and new_ids[:old_len] == self._rendered_queue_ids
+        ):
+            for idx in range(old_len, n):
+                it = queue[idx]
+                is_cur = idx == current_index
+                row = self._create_queue_row(idx, it, is_saved_fn(it.video_id), is_cur)
+                self._queue_rows.append(row)
+                self.queue_lay.insertWidget(self.queue_lay.count() - 1, row)
+            self._rendered_queue_ids = new_ids
+            if 0 <= self._rendered_current_idx < n and self._rendered_current_idx != current_index:
+                self._queue_rows[self._rendered_current_idx].set_current(False)
+            if 0 <= current_index < n:
+                cur_r = self._queue_rows[current_index]
+                cur_r.set_current(True)
+                cur_r.set_playing_indicator(self._is_playing)
+            self._rendered_current_idx = current_index
+            return
+
+        self.clear_queue_widgets()
+        self.empty_lbl.setVisible(False)
+        current_row = None
         for idx, it in enumerate(queue):
             is_cur = idx == current_index
-            row = MusicRowWidget(
-                item=it,
-                in_my_music=is_saved_fn(it.video_id),
-                thumb_cache=self._thumb_cache,
-                palette=self._palette,
-                show_enqueue=False,
-                show_remove=True,
-                is_current=is_cur,
-                compact=True,
-            )
-            row.play_requested.connect(lambda _it, i=idx: self.queue_index_requested.emit(i))
-            row.artist_clicked.connect(self.artist_clicked.emit)
-            row.my_music_toggled.connect(self.my_music_toggled.emit)
-            row.download_requested.connect(self.download_requested.emit)
-            row.remove_requested.connect(self.remove_from_queue_requested.emit)
+            row = self._create_queue_row(idx, it, is_saved_fn(it.video_id), is_cur)
             self._queue_rows.append(row)
             self.queue_lay.insertWidget(self.queue_lay.count() - 1, row)
             if is_cur:
                 row.set_playing_indicator(self._is_playing)
                 current_row = row
+        self._rendered_queue_ids = new_ids
+        self._rendered_current_idx = current_index
 
-        if current_row is not None:
+        if current_row is not None and self.isVisible():
             target = current_row
             QTimer.singleShot(
                 40,

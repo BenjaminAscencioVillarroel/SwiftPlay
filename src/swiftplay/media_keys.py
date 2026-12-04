@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 import sys
+import threading
 import time
+import weakref
 from ctypes import wintypes
 from typing import Any
 
 from PySide6.QtCore import QAbstractNativeEventFilter, QObject, QTimer, Signal
 
+WM_QUIT = 0x0012
 WM_HOTKEY = 0x0312
 WM_KEYDOWN = 0x0100
 WM_KEYUP = 0x0101
@@ -171,6 +175,20 @@ class _KBDLLHOOKSTRUCT(ctypes.Structure):
     ]
 
 
+_ACTIVE_HOOK_FILTERS: weakref.WeakSet[GlobalMediaKeyFilter] = weakref.WeakSet()
+
+
+def _cleanup_all_hook_filters() -> None:
+    for flt in list(_ACTIVE_HOOK_FILTERS):
+        try:
+            flt._uninstall_ll_hook()
+        except Exception:
+            pass
+
+
+atexit.register(_cleanup_all_hook_filters)
+
+
 class GlobalMediaKeyFilter(QAbstractNativeEventFilter, QObject):
     play_pause_pressed = Signal()
     next_pressed = Signal()
@@ -193,8 +211,12 @@ class GlobalMediaKeyFilter(QAbstractNativeEventFilter, QObject):
         self._suspended = False
         self._last_fire_ts: dict[str, float] = {}
 
-        # Estado del hook global WH_KEYBOARD_LL (prioridad absoluta por sobre otras apps/pestañas)
+        # Hook global WH_KEYBOARD_LL aislado en su propio hilo Win32 GetMessageW
+        # para no retener jamás eventos de teclado/juegos si el hilo GUI de Qt trabaja.
+        self._ll_lock = threading.Lock()
         self._ll_hook: Any = None
+        self._ll_thread: threading.Thread | None = None
+        self._ll_thread_id: int = 0
         self._ll_proc = _HOOKPROC(self._ll_keyboard_cb)
         self._ll_bindings: dict[tuple[int, int], tuple[str, Signal]] = {}
         self._ll_vks: set[int] = set()
@@ -204,12 +226,19 @@ class GlobalMediaKeyFilter(QAbstractNativeEventFilter, QObject):
         self._kernel32: Any = None
         if sys.platform == "win32":
             self._init_win32_apis()
+        _ACTIVE_HOOK_FILTERS.add(self)
 
     def _init_win32_apis(self) -> None:
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
         kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
         kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
+        kernel32.GetCurrentThreadId.argtypes = []
+        kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+        kernel32.GetCurrentThread.argtypes = []
+        kernel32.GetCurrentThread.restype = wintypes.HANDLE
+        kernel32.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
+        kernel32.SetThreadPriority.restype = wintypes.BOOL
 
         user32.RegisterHotKey.argtypes = [
             wintypes.HWND,
@@ -239,6 +268,32 @@ class GlobalMediaKeyFilter(QAbstractNativeEventFilter, QObject):
         user32.CallNextHookEx.restype = _LRESULT
         user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
         user32.GetAsyncKeyState.restype = ctypes.c_short
+        user32.PeekMessageW.argtypes = [
+            ctypes.POINTER(wintypes.MSG),
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.UINT,
+            wintypes.UINT,
+        ]
+        user32.PeekMessageW.restype = wintypes.BOOL
+        user32.GetMessageW.argtypes = [
+            ctypes.POINTER(wintypes.MSG),
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.UINT,
+        ]
+        user32.GetMessageW.restype = ctypes.c_int
+        user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        user32.TranslateMessage.restype = wintypes.BOOL
+        user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        user32.DispatchMessageW.restype = _LRESULT
+        user32.PostThreadMessageW.argtypes = [
+            wintypes.DWORD,
+            wintypes.UINT,
+            _WPARAM,
+            _LPARAM,
+        ]
+        user32.PostThreadMessageW.restype = wintypes.BOOL
 
         self._user32 = user32
         self._kernel32 = kernel32
@@ -268,28 +323,83 @@ class GlobalMediaKeyFilter(QAbstractNativeEventFilter, QObject):
     def _install_ll_hook(self) -> bool:
         if sys.platform != "win32" or self._user32 is None or self._kernel32 is None:
             return False
-        if self._ll_hook:
-            return True
-        try:
-            hmod = self._kernel32.GetModuleHandleW(None)
-            hook = self._user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._ll_proc, hmod, 0)
-            if hook:
-                self._ll_hook = hook
+        with self._ll_lock:
+            if self._ll_thread is not None and self._ll_thread.is_alive() and self._ll_hook:
                 return True
-        except Exception:
-            pass
-        return False
+        self._uninstall_ll_hook()
+
+        ready = threading.Event()
+        ok_box = [False]
+
+        def _hook_pump() -> None:
+            user32 = self._user32
+            kernel32 = self._kernel32
+            if user32 is None or kernel32 is None:
+                ready.set()
+                return
+            msg = wintypes.MSG()
+            user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
+            tid = int(kernel32.GetCurrentThreadId())
+            try:
+                # THREAD_PRIORITY_HIGHEST = 2: responde en microsegundos sin depender del hilo GUI
+                kernel32.SetThreadPriority(kernel32.GetCurrentThread(), 2)
+            except Exception:
+                pass
+            hmod = kernel32.GetModuleHandleW(None)
+            hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._ll_proc, hmod, 0)
+            if not hook:
+                ready.set()
+                return
+            with self._ll_lock:
+                self._ll_hook = hook
+                self._ll_thread_id = tid
+            ok_box[0] = True
+            ready.set()
+            try:
+                while True:
+                    ret = int(user32.GetMessageW(ctypes.byref(msg), None, 0, 0))
+                    if ret <= 0:
+                        break
+                    user32.TranslateMessage(ctypes.byref(msg))
+                    user32.DispatchMessageW(ctypes.byref(msg))
+            finally:
+                try:
+                    user32.UnhookWindowsHookEx(hook)
+                except Exception:
+                    pass
+                with self._ll_lock:
+                    if self._ll_hook == hook:
+                        self._ll_hook = None
+                        self._ll_thread_id = 0
+
+        th = threading.Thread(target=_hook_pump, name="SwiftPlayKeyboardHook", daemon=True)
+        with self._ll_lock:
+            self._ll_thread = th
+        th.start()
+        ready.wait(timeout=1.5)
+        return bool(ok_box[0])
 
     def _uninstall_ll_hook(self) -> None:
         self._ll_down_keys.clear()
-        if sys.platform != "win32" or not self._ll_hook or self._user32 is None:
+        if sys.platform != "win32" or self._user32 is None:
             self._ll_hook = None
+            self._ll_thread_id = 0
+            self._ll_thread = None
             return
-        try:
-            self._user32.UnhookWindowsHookEx(self._ll_hook)
-        except Exception:
-            pass
-        self._ll_hook = None
+        with self._ll_lock:
+            tid = int(self._ll_thread_id)
+            th = self._ll_thread
+            self._ll_thread = None
+            self._ll_thread_id = 0
+        if tid:
+            try:
+                self._user32.PostThreadMessageW(tid, WM_QUIT, 0, 0)
+            except Exception:
+                pass
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=0.5)
+        with self._ll_lock:
+            self._ll_hook = None
 
     def _read_async_mods(self) -> int:
         user32 = self._user32
@@ -315,26 +425,35 @@ class GlobalMediaKeyFilter(QAbstractNativeEventFilter, QObject):
         self._last_fire_ts[action_key] = now
         QTimer.singleShot(0, sig.emit)
 
+    def _emit_from_hook_thread(self, action_key: str, sig: Any) -> None:
+        now = time.monotonic()
+        if (now - self._last_fire_ts.get(action_key, 0.0)) < 0.18:
+            return
+        self._last_fire_ts[action_key] = now
+        sig.emit()
+
     def _ll_keyboard_cb(self, n_code: int, w_param: int, l_param: int) -> int:
         try:
             if n_code == 0 and l_param:
-                info = _KBDLLHOOKSTRUCT.from_address(int(l_param))
-                vk = int(info.vkCode)
-                if w_param in (WM_KEYUP, WM_SYSKEYUP):
-                    self._ll_down_keys.discard(vk)
-                elif (
-                    not self._suspended
-                    and w_param in (WM_KEYDOWN, WM_SYSKEYDOWN)
-                    and vk in self._ll_vks
-                ):
-                    mods = self._read_async_mods()
-                    binding = self._ll_bindings.get((mods, vk))
-                    if binding is not None:
-                        if vk not in self._ll_down_keys:
-                            self._ll_down_keys.add(vk)
-                            action_key, sig = binding
-                            self._emit_debounced(action_key, sig)
-                        return 1
+                vks = self._ll_vks
+                if vks:
+                    vk = int(_KBDLLHOOKSTRUCT.from_address(int(l_param)).vkCode)
+                    if w_param in (WM_KEYUP, WM_SYSKEYUP):
+                        if vk in self._ll_down_keys:
+                            self._ll_down_keys.discard(vk)
+                    elif (
+                        not self._suspended
+                        and vk in vks
+                        and w_param in (WM_KEYDOWN, WM_SYSKEYDOWN)
+                    ):
+                        mods = self._read_async_mods()
+                        binding = self._ll_bindings.get((mods, vk))
+                        if binding is not None:
+                            if vk not in self._ll_down_keys:
+                                self._ll_down_keys.add(vk)
+                                action_key, sig = binding
+                                self._emit_from_hook_thread(action_key, sig)
+                            return 1
         except Exception:
             pass
         user32 = self._user32
@@ -342,7 +461,7 @@ class GlobalMediaKeyFilter(QAbstractNativeEventFilter, QObject):
             return int(user32.CallNextHookEx(None, n_code, w_param, l_param))
         return 0
 
-    def _clear_discord_bindings(self) -> None:
+    def _clear_discord_os_hotkeys(self) -> None:
         if sys.platform == "win32" and self._hwnd and self._user32 is not None:
             for hk_id in self._discord_reg_ids:
                 try:
@@ -350,8 +469,11 @@ class GlobalMediaKeyFilter(QAbstractNativeEventFilter, QObject):
                 except Exception:
                     pass
         self._discord_reg_ids.clear()
-        self._ll_bindings.clear()
-        self._ll_vks.clear()
+
+    def _clear_discord_bindings(self) -> None:
+        self._clear_discord_os_hotkeys()
+        self._ll_bindings = {}
+        self._ll_vks = set()
         self._ll_down_keys.clear()
 
     def configure_discord_hotkeys(
@@ -365,7 +487,8 @@ class GlobalMediaKeyFilter(QAbstractNativeEventFilter, QObject):
         mute_force_priority: bool = True,
     ) -> dict[str, str]:
         """Configura los atajos globales de Discord; devuelve estado por acción."""
-        self._clear_discord_bindings()
+        self._clear_discord_os_hotkeys()
+        self._ll_down_keys.clear()
         statuses: dict[str, str] = {}
         entries = (
             ("mute", _HOTKEY_DISCORD_MUTE, mute, self.discord_mute_pressed, bool(mute_force_priority)),
@@ -376,11 +499,15 @@ class GlobalMediaKeyFilter(QAbstractNativeEventFilter, QObject):
         )
 
         if sys.platform != "win32":
+            self._ll_bindings = {}
+            self._ll_vks = set()
             for name, _hk_id, spec, _sig, _prio in entries:
                 statuses[name] = "disabled" if not str(spec or "").strip() else "invalid"
             self._uninstall_ll_hook()
             return statuses
 
+        new_bindings: dict[tuple[int, int], tuple[str, Signal]] = {}
+        new_vks: set[int] = set()
         for name, hk_id, spec, sig, prefer_hook in entries:
             raw = str(spec or "").strip()
             if not raw:
@@ -392,10 +519,10 @@ class GlobalMediaKeyFilter(QAbstractNativeEventFilter, QObject):
                 continue
             mods, vk = parsed
 
-            if prefer_hook and (mods, vk) not in self._ll_bindings:
+            if prefer_hook and (mods, vk) not in new_bindings:
                 if self._install_ll_hook():
-                    self._ll_bindings[(mods, vk)] = (name, sig)
-                    self._ll_vks.add(vk)
+                    new_bindings[(mods, vk)] = (name, sig)
+                    new_vks.add(vk)
                     statuses[name] = "global_hook"
                     continue
 
@@ -414,14 +541,16 @@ class GlobalMediaKeyFilter(QAbstractNativeEventFilter, QObject):
                 statuses[name] = "global_os"
                 continue
 
-            if (mods, vk) not in self._ll_bindings and self._install_ll_hook():
-                self._ll_bindings[(mods, vk)] = (name, sig)
-                self._ll_vks.add(vk)
+            if (mods, vk) not in new_bindings and self._install_ll_hook():
+                new_bindings[(mods, vk)] = (name, sig)
+                new_vks.add(vk)
                 statuses[name] = "global_hook"
             else:
                 statuses[name] = "conflict"
 
-        if not self._ll_bindings:
+        self._ll_bindings = new_bindings
+        self._ll_vks = new_vks
+        if not new_bindings:
             self._uninstall_ll_hook()
         return statuses
 
@@ -442,7 +571,11 @@ class GlobalMediaKeyFilter(QAbstractNativeEventFilter, QObject):
     def nativeEventFilter(self, event_type, message):  # type: ignore[override]
         if sys.platform != "win32":
             return False, 0
-        if event_type in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+        try:
+            ev_bytes = bytes(event_type)
+        except Exception:
+            return False, 0
+        if ev_bytes in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
             msg = wintypes.MSG.from_address(int(message))
             if msg.message == WM_HOTKEY:
                 hk_id = int(msg.wParam)

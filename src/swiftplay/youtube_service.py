@@ -1597,7 +1597,7 @@ class YouTubeService:
     # ------------------------------------------------------------------
 
     _STREAM_CACHE_TTL = 1500.0
-    _STREAM_CACHE_MAX = 6
+    _STREAM_CACHE_MAX = 12
 
     @staticmethod
     def _is_stream_url_expired(url: str, margin_sec: float = 120.0) -> bool:
